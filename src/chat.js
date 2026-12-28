@@ -232,6 +232,27 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
 
   // ---------- The talk bar ----------
 
+  // Role plus where the answers come from, so it is clear whether a downloaded brain is in use.
+  function roleText(id) {
+    let source = 'scripted replies';
+    try {
+      const st = brain.status();
+      if (st.engine === 'local' && st.state === 'ready') {
+        const m = brain.models().find(x => x.id === st.modelId);
+        source = (m ? m.label.toLowerCase() : 'downloaded') + ' brain';
+      } else if (st.state === 'downloading' || st.state === 'loading') source = 'brain getting ready';
+    } catch (err) { /* keep the default */ }
+    return ((byId[id] && byId[id].role) || '') + ' · ' + source;
+  }
+
+  // A short code for the last listening attempt, shown with "I did not catch that" so a picture
+  // of the screen is enough to see what the microphone did.
+  function micCode() {
+    const v = voice && voice.debug;
+    if (!v) return '';
+    return ` [t${v.starts} e${v.ends} s${v.audio} v${v.speech} h${v.results} ${v.lastMs}ms w${v.waited} ${v.lastError || '-'} ${v.startError || '-'}]`;
+  }
+
   function setNote(text, forMs = 0) {
     clearTimeout(noteTimer);
     if (el.note.textContent !== text) el.note.textContent = text;
@@ -278,7 +299,7 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     if (director) { try { director.engage(id); } catch (err) { /* optional */ } }
     hideBubble(id);                                        // whatever they were saying to a colleague
     el.name.textContent = nameOf(id);
-    el.role.textContent = byId[id].role || '';
+    el.role.textContent = roleText(id);
     lastSaid = '';
     showLast();
     el.input.value = '';
@@ -457,7 +478,7 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
       mood(id, null);
       showLast();
       if (!voice.canListen) setTyping(true, false);
-      else setNote('I did not catch that. Hold the button and try again.', 5000);
+      else setNote('I did not catch that. Hold the button and try again.' + micCode(), 12000);
     });
   }
 
@@ -725,7 +746,7 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     forgetTimer = setTimeout(() => { el.forgetDone.textContent = ''; }, 4000);
   });
 
-  cleanups.push(brain.onStatus(st => { if (!destroyed) renderBrain(st); }));
+  cleanups.push(brain.onStatus(st => { if (!destroyed) { renderBrain(st); if (activeId) el.role.textContent = roleText(activeId); } }));
   if (typeof voice.onChange === 'function') cleanups.push(voice.onChange(() => { if (!destroyed) renderVoice(); }));
 
   // ---------- Start ----------
