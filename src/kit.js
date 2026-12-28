@@ -3,8 +3,8 @@
 // arguments reuses one material or geometry. Never mutate what these return
 // (no geometry.translate(), no material.color.set()); ask for a new one instead.
 
-import * as THREE from 'three';
-import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import * as THREE from '../vendor/three/build/three.module.min.js';
+import { RoundedBoxGeometry } from '../vendor/three/examples/jsm/geometries/RoundedBoxGeometry.js';
 
 const materials = new Map();
 const geometries = new Map();

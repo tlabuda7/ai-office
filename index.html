@@ -2,69 +2,113 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<!--
+  Content-Security-Policy. This page is public and shows text typed by the owner and text written by
+  a language model, so nothing may run except our own files. Everything is forbidden unless listed:
+    script-src   our own files; 'wasm-unsafe-eval' lets the downloaded brain (WebAssembly, see
+                 src/brain/host.js and vendor/web-llm) be compiled. There is no 'unsafe-inline', no
+                 'unsafe-eval' and no inline script or import map (every import is a relative path).
+    style-src    styles.css only. There is no <style> block and no style="" attribute; positions set
+                 from script go through element.style, which this does not block.
+    worker-src   the brain's worker. src/brain/local.js starts it from a one-line blob: module that
+                 imports src/brain/worker.js, because only a blob: worker inherits this policy (a
+                 worker started from its own address would run with no policy at all on GitHub
+                 Pages). Hence blob: here; script-src still decides what that worker may import.
+    connect-src  where a brain is downloaded from when the owner presses Download: huggingface.co and
+                 the file servers it redirects to (*.hf.co), and raw.githubusercontent.com for the
+                 model's WebGPU program. Nothing else may be contacted.
+  A <meta> policy cannot forbid framing, so src/boot.js refuses to start inside a frame.
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; worker-src 'self' blob:; connect-src 'self' https://huggingface.co https://*.hf.co https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-visual">
 <title>AI office diorama</title>
-<meta name="claude:search" content="A 3D low-poly diorama of a small upstairs office on a Tokyo back street at dusk, with three characters at their desks, a task board on the wall, a vending machine, a bike, a streetlamp and power lines. Drag to turn the block, pinch to zoom and tap a character to make them look up. A static scene, the first step of a voice-controlled AI agent office.">
-<style>
-  :root {
-    /* Layout: one full-screen canvas; a name card and a hint float over it at the bottom. */
-    --sky-top: #141a3a;
-    --sky-mid: #3a3565;
-    --sky-low: #c96f5a;
-    --ink: #fdf3e3;
-    --card: rgba(20, 22, 44, 0.78);
-    --accent: #ffc56b;
-    --font-display: ui-rounded, "Hiragino Maru Gothic ProN", "Avenir Next", system-ui, sans-serif;
-    --font-body: ui-rounded, "Avenir Next", system-ui, sans-serif;
-    color-scheme: dark;
-  }
-  html, body { height: 100%; margin: 0; }
-  body {
-    background: linear-gradient(180deg, var(--sky-top) 0%, var(--sky-mid) 48%, var(--sky-low) 100%);
-    color: var(--ink);
-    font-family: var(--font-body);
-    overflow: hidden;
-    overscroll-behavior: none;
-    -webkit-user-select: none; user-select: none;
-    -webkit-touch-callout: none;
-  }
-  #scene { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
-  #overlay {
-    position: fixed; left: 16px; right: 16px; bottom: calc(20px + env(safe-area-inset-bottom, 0px));
-    display: flex; flex-direction: column; align-items: center; gap: 10px;
-    pointer-events: none;
-  }
-  #card {
-    background: var(--card);
-    border: 1px solid rgba(255, 197, 107, 0.35);
-    border-radius: 14px;
-    padding: 10px 16px;
-    text-align: center;
-    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
-    opacity: 0; transform: translateY(6px);
-    transition: opacity .2s, transform .2s;
-  }
-  #card.on { opacity: 1; transform: none; }
-  #card b { display: block; font-family: var(--font-display); font-weight: 700; font-size: 18px; color: var(--accent); }
-  #card span { font-size: 13px; }
-  #hint { font-size: 13px; opacity: .8; text-shadow: 0 1px 6px rgba(0,0,0,.6); text-align: center; }
-  #fail { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 24px; text-align: center; font-size: 15px; }
-  @media (prefers-reduced-motion: reduce) { #card { transition: none; } }
-</style>
-<script type="importmap">
-{ "imports": {
-  "three": "./vendor/three/build/three.module.min.js",
-  "three/addons/": "./vendor/three/examples/jsm/"
-} }
-</script>
+<link rel="stylesheet" href="./styles.css">
 </head>
 <body>
 <canvas id="scene" aria-label="3D diorama of the office and the street below it"></canvas>
+
+<!-- Speech bubbles are made by src/chat.js. They are for the eye; what is said is also put in #said. -->
+<div id="bubbles" aria-hidden="true"></div>
+<div id="said" class="sr-only" aria-live="polite"></div>
+
 <div id="overlay">
   <div id="card" aria-live="polite"><b id="card-name"></b><span id="card-role"></span></div>
-  <div id="hint">Drag to turn · pinch to zoom · tap someone</div>
+  <div id="hint">Tap someone to talk to them<small>Drag to turn, pinch to zoom</small></div>
 </div>
+
+<button id="settings-btn" class="round" type="button" aria-label="Settings" aria-haspopup="dialog">
+  <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+</button>
+
+<section id="talk" aria-label="Conversation">
+  <div id="talk-who"><b id="talk-name"></b><span id="talk-role"></span></div>
+  <button id="talk-close" class="round" type="button" aria-label="End the conversation">
+    <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+  </button>
+  <p id="talk-line"></p>
+  <div id="talk-ctl">
+    <div id="talk-voice">
+      <button id="talk-keys" class="round big" type="button" aria-label="Type instead">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8 14h8"/></svg>
+      </button>
+      <button id="talk-mic" type="button" aria-label="Hold to talk" aria-pressed="false">
+        <span class="ring"></span><span class="ring"></span>
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg>
+      </button>
+      <span class="pad"></span>
+    </div>
+    <div id="talk-type">
+      <button id="talk-tomic" class="round big" type="button" aria-label="Talk instead">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg>
+      </button>
+      <input id="talk-input" type="text" maxlength="500" placeholder="Write something" aria-label="Your message"
+             autocomplete="off" autocapitalize="sentences" enterkeyhint="send">
+      <button id="talk-send" class="round big go" type="button" aria-label="Send">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+      </button>
+    </div>
+  </div>
+  <p id="talk-note" role="status"></p>
+</section>
+
+<div id="sheet-back"></div>
+<section id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+  <header>
+    <h2 id="sheet-title">Settings</h2>
+    <button id="sheet-close" class="round" type="button" aria-label="Close settings">
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </header>
+
+  <h3>Brain</h3>
+  <p id="brain-status" role="status"></p>
+  <div id="brain-meter" class="meter" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100" hidden><i></i></div>
+  <p id="brain-about">Right now they answer from a small script. With a downloaded brain they make up their own answers. The small one is quick but simple. It is stored on this device and runs here, so what you say to them is not sent anywhere. The download itself comes from Hugging Face and GitHub.</p>
+  <ul id="brain-models"></ul>
+  <p id="brain-why" class="soft" hidden></p>
+  <p id="brain-wifi" class="soft">The download is large, so it is best done on Wi-Fi. Safari may clear it if you do not visit for a week. Add the page to your Home Screen to keep it.</p>
+  <button id="brain-stop" class="btn" type="button" hidden>Stop</button>
+  <button id="brain-remove" class="btn" type="button" hidden>Remove the brain from this device</button>
+
+  <h3>Voice</h3>
+  <div class="row"><span id="lbl-voice">Speak replies out loud</span><button id="sw-voice" class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="lbl-voice"></button></div>
+  <p class="soft">No sound? Check the silent switch.</p>
+  <ul id="voice-list"></ul>
+  <p id="voice-why" class="soft" hidden></p>
+  <p id="voice-online" class="soft" hidden>This device has no built-in English voice, so replies are spoken by an online voice. The words of each reply are sent to the maker of that voice.</p>
+  <div class="row"><span id="lbl-ambient">Speak their own chats out loud too</span><button id="sw-ambient" class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="lbl-ambient"></button></div>
+  <p id="voice-privacy" class="soft">When you talk, your browser turns your speech into text. To do that it may send the sound to Apple or Google.</p>
+
+  <h3>Memory</h3>
+  <p class="soft">Each of them remembers the last few things you said to each other. This is kept on this device only.</p>
+  <button id="forget-chats" class="btn" type="button">Forget our chats</button>
+  <span id="forget-done" class="soft" role="status"></span>
+
+  <h3>Looking around</h3>
+  <p class="soft">Drag to turn the office. Pinch to zoom, or use two fingers to slide. Tap someone to talk and the view moves in on them. Tap them again, or the cross, to say goodbye.</p>
+</section>
+
 <div id="fail">The 3D scene could not start in this browser.</div>
-<script type="module" src="./src/main.js"></script>
+<script type="module" src="./src/boot.js"></script>
 </body>
 </html>

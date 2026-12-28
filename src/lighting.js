@@ -1,7 +1,7 @@
 // Fixed dusk lighting for step 1. Step 5 replaces this with time of day and weather.
 // All real lights live here so the count stays phone-friendly; models only use glowing materials.
 
-import * as THREE from 'three';
+import * as THREE from '../vendor/three/build/three.module.min.js';
 import { L, LIGHTS } from './layout.js';
 
 export function buildLighting(scene) {

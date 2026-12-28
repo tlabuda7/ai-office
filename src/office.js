@@ -1,4 +1,5 @@
-// The upstairs office: slab, cut-away walls, big window, task board, three desks and room dressing.
+// The upstairs office: slab, cut-away walls, big window, task board, three desks, the water cooler
+// and room dressing. The office chairs are not here: they swivel, so characters.js builds them.
 // Everything is static geometry built with the kit, except the task cards, which the returned
 // group can rebuild at any time: root.userData.setBoardCards([{ id, col, colour, who, title }]).
 // Real lights live in lighting.js.
@@ -554,29 +555,7 @@ export function buildOffice(kit, L) {
   // FURNITURE PARTS
   // =====================================================================
 
-  // Office chair. Origin on the floor under the centre of the seat; the back is on +z.
-  // The seat surface is at L.seat.h and the back stops below shoulder height.
-  function chair(parent, x, z, rotY, fabric, arms) {
-    const g = group({ parent, pos: [x, 0, z], rot: [0, rotY, 0], name: 'chair' });
-    const sh = L.seat.h;
-    for (let i = 0; i < 5; i++) {
-      const a = (i / 5) * Math.PI * 2 + 0.3;
-      sbox(0.045, 0.03, 0.3, M.black, { parent: g, pos: [Math.sin(a) * 0.15, 0.075, Math.cos(a) * 0.15], rot: [0, a, 0] });
-      ball(0.032, M.grey, { parent: g, pos: [Math.sin(a) * 0.29, 0.032, Math.cos(a) * 0.29], detail: 0 });
-    }
-    cyl(0.028, 0.035, 0.26, M.steel, { parent: g, pos: [0, 0.21, 0], seg: 6 });
-    sbox(0.2, 0.04, 0.24, M.black, { parent: g, pos: [0, sh - 0.1, 0.02] });
-    box(0.48, 0.08, 0.46, fabric, { parent: g, pos: [0, sh - 0.04, 0], bevel: 0.03 });
-    // Back: a bent post and a low, slightly reclined pad.
-    stick([0, sh - 0.09, 0.14], [0, sh - 0.06, 0.29], 0.022, M.black, g);
-    stick([0, sh - 0.06, 0.29], [0, sh + 0.2, 0.275], 0.022, M.black, g);
-    box(0.44, 0.34, 0.07, fabric, { parent: g, pos: [0, sh + 0.28, 0.245], rot: [0.12, 0, 0], bevel: 0.03 });
-    if (arms) for (const s of [-1, 1]) {
-      sbox(0.03, 0.2, 0.03, M.black, { parent: g, pos: [s * 0.255, sh + 0.06, 0.05] });
-      sbox(0.06, 0.03, 0.26, M.black, { parent: g, pos: [s * 0.255, sh + 0.17, 0.02] });
-    }
-    return g;
-  }
+  // The office chairs are built in characters.js: they swivel and are part of each person's rig.
 
   // Monitor standing on the desktop, screen facing local +z (before rotY).
   function monitor(parent, x, z, rotY, w, h, screen, lift = 0.11) {
@@ -680,8 +659,6 @@ export function buildOffice(kit, L) {
     }
     for (const sx of [-1, 1]) for (const sz of [-1, 1]) sbox(0.012, 0.1, 0.012, M.black, { parent: g, pos: [0.56 + sx * 0.129, 0.79, -0.14 + sz * 0.169] });
     sbox(0.08, 0.002, 0.08, M.yellow, { parent: g, pos: [0.57, 0.858, -0.1], rot: [0, 0.3, 0] });
-    // His chair is empty (he is at the board): pulled back and turned toward the board.
-    chair(g, L.seat.x + 0.1, L.seat.z + 0.05, 0.75, M.leather, true);
   }
 
   // ----- Jess: engineer by the window. White sit-stand desk, two screens, headphones, bottle, plant. -----
@@ -718,7 +695,6 @@ export function buildOffice(kit, L) {
     // Phone and a notepad.
     sbox(0.07, 0.008, 0.14, M.black, { parent: g, pos: [0.42, 0.744, 0.26], rot: [0, -0.3, 0] });
     sbox(0.13, 0.012, 0.18, M.yellow, { parent: g, pos: [-0.22, 0.746, 0.28], rot: [0, 0.12, 0] });
-    chair(g, L.seat.x, L.seat.z, 0, M.teal, false);
   }
 
   // ----- Enow: engineer in the middle. Birch top on splayed legs, mechanical keyboard, books, sticky notes. -----
@@ -761,7 +737,6 @@ export function buildOffice(kit, L) {
     [[0.3, -0.06, M.yellow, 0.3], [0.39, -0.03, M.pink, -0.2], [-0.36, 0.3, M.yellow, 0.1]].forEach(([x, z, m, r]) =>
       sbox(0.08, 0.004, 0.08, m, { parent: g, pos: [x, 0.743, z], rot: [0, r, 0] }));
     cyl(0.033, 0.033, 0.12, M.mint, { parent: g, pos: [-0.33, 0.8, -0.02], seg: 7 });             // drinks can
-    chair(g, L.seat.x, L.seat.z, 0, M.rustChair, false);
   }
 
   // =====================================================================
@@ -855,6 +830,47 @@ export function buildOffice(kit, L) {
       const bl = cone(0.045, r3(hgt), i % 2 ? M.leafC : M.leafB, { parent: g, seg: 4, pos: [px + Math.cos(a) * r, sy + hgt / 2 - 0.02, -0.02 + Math.sin(a) * r], scale: [1, 1, 0.35] });
       bl.rotation.set(Math.sin(a) * 0.14, a, -Math.cos(a) * 0.14);
     }
+  }
+
+  // Water cooler on the back wall between the board and Wout's desk (L.cooler), with a small bin.
+  {
+    const c = L.cooler, g = group({ parent: root, name: 'cooler', pos: [c.x, FY, c.z] });
+    const water = mat('#8fd0f2', { rough: 0.15 }), waterDeep = mat('#5fb2e6', { rough: 0.2 });
+    // Body: plinth, cabinet with a door line, a darker recess for the taps, and the top collar.
+    sbox(c.w - 0.04, 0.05, c.d - 0.04, M.grey, { parent: g, pos: [0, 0.025, 0] });
+    box(c.w, 0.98, c.d, M.white, { parent: g, pos: [0, 0.54, 0], bevel: 0.03 });
+    sbox(c.w - 0.07, 0.36, 0.01, M.frost, { parent: g, pos: [0, 0.3, c.d / 2 + 0.002] });
+    sbox(0.02, 0.1, 0.014, M.steel, { parent: g, pos: [c.w / 2 - 0.07, 0.36, c.d / 2 + 0.01] });
+    sbox(c.w - 0.07, 0.3, 0.05, M.grey, { parent: g, pos: [0, 0.8, c.d / 2 - 0.02] });
+    // Two taps (cold blue, hot red) over a drip tray with a grille.
+    [[-0.065, M.sky], [0.065, M.red]].forEach(([x, m]) => {
+      sbox(0.036, 0.03, 0.07, M.white, { parent: g, pos: [x, c.tapH, c.d / 2 + 0.02] });
+      cyl(0.011, 0.011, 0.04, M.steel, { parent: g, pos: [x, c.tapH - 0.03, c.d / 2 + 0.04], seg: 5 });
+      sbox(0.04, 0.012, 0.05, m, { parent: g, pos: [x, c.tapH + 0.022, c.d / 2 + 0.035], rot: [0.35, 0, 0] });
+    });
+    box(c.w - 0.08, 0.025, 0.12, M.grey, { parent: g, pos: [0, 0.665, c.d / 2 + 0.05], bevel: 0.008 });
+    for (let i = 0; i < 4; i++) sbox(c.w - 0.12, 0.004, 0.012, M.steel, { parent: g, pos: [0, 0.68, c.d / 2 + 0.014 + i * 0.026] });
+    sbox(0.02, 0.012, 0.006, M.led, { parent: g, pos: [0, 0.99, c.d / 2 + 0.003], shadow: false });
+    cyl(0.12, 0.15, 0.05, M.grey, { parent: g, pos: [0, 1.05, 0], seg: 10 });
+    // The bottle, upside down: neck, shoulder, ribbed barrel, domed base, with a highlight strip.
+    cyl(0.05, 0.04, 0.07, waterDeep, { parent: g, pos: [0, 1.1, 0], seg: 10 });
+    cyl(0.135, 0.05, 0.09, water, { parent: g, pos: [0, 1.175, 0], seg: 10 });
+    cyl(0.135, 0.135, 0.13, water, { parent: g, pos: [0, 1.285, 0], seg: 10 });
+    cyl(0.128, 0.128, 0.02, waterDeep, { parent: g, pos: [0, 1.36, 0], seg: 10 });
+    cyl(0.135, 0.135, 0.12, water, { parent: g, pos: [0, 1.43, 0], seg: 10 });
+    cyl(0.1, 0.135, 0.04, water, { parent: g, pos: [0, 1.51, 0], seg: 10 });
+    sbox(0.028, 0.25, 0.008, M.cap, { parent: g, pos: [0.062, 1.36, 0.119], rot: [0, 0.48, 0], shadow: false });
+    sbox(0.012, 0.12, 0.008, M.cap, { parent: g, pos: [0.098, 1.4, 0.09], rot: [0, 0.83, 0], shadow: false });
+    // A sleeve of paper cups on the side, and one loose cup on top of the cabinet edge.
+    cyl(0.04, 0.04, 0.3, M.frost, { parent: g, pos: [-c.w / 2 - 0.045, 0.82, 0.06], seg: 7 });
+    for (let i = 0; i < 4; i++) cyl(0.036, 0.03, 0.012, M.paper, { parent: g, pos: [-c.w / 2 - 0.045, 0.655 - i * 0.014, 0.06], seg: 7 });
+    sbox(0.02, 0.04, 0.05, M.steel, { parent: g, pos: [-c.w / 2 - 0.01, 0.9, 0.06] });
+    // Small bin for used cups, under the corner of the board.
+    const bx = -0.37, bz = 0.02;
+    cyl(0.1, 0.08, 0.26, M.teal, { parent: g, pos: [bx, 0.13, bz], seg: 8, open: true });
+    cyl(0.08, 0.08, 0.02, M.black, { parent: g, pos: [bx, 0.012, bz], seg: 8 });
+    cyl(0.034, 0.028, 0.07, M.paper, { parent: g, pos: [bx + 0.02, 0.2, bz], rot: [0.5, 0, 0.4], seg: 7 });
+    cyl(0.034, 0.028, 0.07, M.paper, { parent: g, pos: [bx - 0.03, 0.22, bz + 0.02], rot: [-0.3, 0, -0.7], seg: 7 });
   }
 
   // Filing cabinet with a printer in the back right corner.

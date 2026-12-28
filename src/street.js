@@ -6,7 +6,7 @@
 // pool), and no real lights (glow is emissive only; the real lights are in lighting.js at the
 // LIGHTS positions).
 
-import { ConvexGeometry } from 'three/addons/geometries/ConvexGeometry.js';
+import { ConvexGeometry } from '../vendor/three/examples/jsm/geometries/ConvexGeometry.js';
 import { LIGHTS } from './layout.js';
 
 export function buildStreet(kit, L) {

@@ -1,18 +1,33 @@
-// Entry point: renderer, camera, touch controls, tap-to-select, and scene assembly.
+// The scene: renderer, camera, touch controls, tap-to-select, and scene assembly. Loaded by
+// src/boot.js (which refuses to start inside a frame on another site).
 //
-// URL parameters for development (tools/shot.mjs uses them):
+// URL parameters for development (tools/shot.mjs uses them). None of them reaches the page as text;
+// a value that is not a number is ignored:
 //   only=office,street,characters   build only these parts
 //   az, el, zoom                    start camera azimuth and elevation (radians) and zoom factor
 //   tx, ty, tz                      start camera target
 //   nomerge=1                       skip the static-mesh merge
+//   routine=fast | off              read by director.js: the office routine sooner, or not at all
+//   brain=scripted | fake           read by brain/index.js: no local model, or a pretend one.
+//                                   brain=fake and brainfail are honoured only on localhost.
+//
+// Selection: select(person | null) is the ONLY way the selection changes (a tap on the canvas, the
+// talk bar's close button and chat.say() all go through it). It tells everyone who asked through
+// selectListeners; chat.js listens there and does the rest (director.engage / release, the talk
+// bar, stopping speech). main.js itself:
+//   - eases the camera in on the selected person and back out afterwards (see select, talkFocus)
+//   - turns their head to the camera (turnHeads) and puts a soft ring on the floor under them
+//   - slides the picture so they stay clear of the talk bar (liftFor)
+// Taps pick people in screen space first (pickOnScreen), so a finger only has to land near them.
 
-import * as THREE from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import * as THREE from '../vendor/three/build/three.module.min.js';
+import { mergeGeometries } from '../vendor/three/examples/jsm/utils/BufferGeometryUtils.js';
 import { L } from './layout.js';
 import { buildLighting } from './lighting.js';
 
 const params = new URLSearchParams(location.search);
-const num = (k, d) => (params.has(k) ? parseFloat(params.get(k)) : d);
+// A number from the address, or the default when it is missing or not a number.
+const num = (k, d) => { const v = params.has(k) ? parseFloat(params.get(k)) : d; return Number.isFinite(v) ? v : d; };
 const only = params.get('only')?.split(',');
 const wants = part => !only || only.includes(part);
 
@@ -111,12 +126,14 @@ function clampGoal() {
   goal.el = THREE.MathUtils.clamp(goal.el, LIMIT.elMin, LIMIT.elMax);
   goal.zoom = THREE.MathUtils.clamp(goal.zoom, LIMIT.zoomMin, LIMIT.zoomMax);
   // Zooming in homes on the middle of the office: the point the camera looks at slides from the
-  // whole-block home to the office centre over the first part of the zoom.
+  // whole-block home to the office centre over the first part of the zoom. While someone is
+  // selected the camera looks at them instead.
   const t = devTarget ? 0 : THREE.MathUtils.smoothstep((1 - goal.zoom) / 0.4, 0, 1);
-  focus.copy(HOME.target).lerp(OFFICE_CENTRE, t);
+  if (selected) focus.copy(talkFocus);
+  else focus.copy(HOME.target).lerp(OFFICE_CENTRE, t);
   // A two-finger pan moves away from that point, within a box that opens up as the zoom goes in,
   // so the whole block stays centred when zoomed out.
-  const allow = devTarget ? 1 : THREE.MathUtils.clamp((LIMIT.zoomMax - goal.zoom) / 0.3, 0, 1);
+  const allow = devTarget || selected ? 1 : THREE.MathUtils.clamp((LIMIT.zoomMax - goal.zoom) / 0.3, 0, 1);
   panBox.min.copy(focus).lerp(BOUNDS.min, allow).min(focus);
   panBox.max.copy(focus).lerp(BOUNDS.max, allow).max(focus);
   goal.target.copy(focus).add(pan);
@@ -125,15 +142,32 @@ function clampGoal() {
 }
 const panBox = new THREE.Box3();
 const focus = new THREE.Vector3();
+// Talking to someone: the camera eases in to TALK_ZOOM (or stays nearer if it already was) and
+// looks at their head. `before` is the view to go back to when the conversation ends.
+const TALK_ZOOM = 0.3;
+const talkFocus = new THREE.Vector3();
+const before = { zoom: 1, pan: new THREE.Vector3() };
+const headAt = new THREE.Vector3();
+// Their head moves a little all the time (breathing, nodding). The camera only follows when they
+// have really moved, for example when they finish sitting down.
+function followSelected() {
+  if (!selected) return;
+  selected.head.getWorldPosition(headAt);
+  if (headAt.distanceToSquared(talkFocus) > 0.09) { talkFocus.copy(headAt); clampGoal(); }
+}
 // Middle of the upstairs room, a little above desk height.
 const OFFICE_CENTRE = new THREE.Vector3(0, L.office.floorY + 0.9, (L.building.zMin + L.building.zMax) / 2);
 
 function placeCamera(dt) {
+  followSelected();
   const k = 1 - Math.exp(-dt * 12);
+  // Zooming in on someone, and back out, is slower than following a finger.
+  if (glide > 0) glide = Math.max(0, glide - dt);
+  const kz = glide > 0 ? 1 - Math.exp(-dt * 5) : k;
   cur.az += (goal.az - cur.az) * k;
   cur.el += (goal.el - cur.el) * k;
-  cur.zoom += (goal.zoom - cur.zoom) * k;
-  cur.target.lerp(goal.target, k);
+  cur.zoom += (goal.zoom - cur.zoom) * kz;
+  cur.target.lerp(goal.target, kz);
   const d = fitDistance * cur.zoom, ce = Math.cos(cur.el);
   camera.position.set(
     cur.target.x + d * Math.sin(cur.az) * ce,
@@ -141,7 +175,45 @@ function placeCamera(dt) {
     cur.target.z + d * Math.cos(cur.az) * ce,
   );
   camera.lookAt(cur.target);
+  liftFor(dt);
 }
+
+// While the talk bar is open the picture slides so the selected person stands clear of it (and of
+// the screen's side edges), with their head about half way up the free part of the screen so the
+// speech bubble has room above: the camera moves along its own up and right axes, so nothing turns
+// or changes size. The slide is in CSS pixels and is eased, so opening the bar, the keyboard or
+// switching person glides.
+let lift = 0, slide = 0;          // pixels the picture is moved up, and to the right
+let glide = 0;                    // seconds left of the slow camera move after a selection change
+const feet = new THREE.Vector3();
+function liftFor(dt) {
+  let wantUp = 0, wantRight = 0;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (selected && chat && h) {
+    camera.updateMatrixWorld();
+    // Where their feet would be on screen without any slide (moving the camera sideways moves
+    // everything at their depth by the same number of pixels).
+    selected.root.getWorldPosition(feet).sub(camera.position);
+    const depth = feet.dot(camera.getWorldDirection(camDir));
+    const pxPerUnit = h / (2 * depth * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+    const x = w / 2 + feet.dot(camRight.setFromMatrixColumn(camera.matrixWorld, 0)) * pxPerUnit;
+    const y = h / 2 - feet.dot(camUp.setFromMatrixColumn(camera.matrixWorld, 1)) * pxPerUnit;
+    liftUnit = 1 / pxPerUnit;
+    const edge = Math.min(70, w * 0.2);
+    headAt.sub(camera.position);                       // followSelected() left their head in headAt
+    const headY = h / 2 - headAt.dot(camUp) * pxPerUnit;
+    wantUp = THREE.MathUtils.clamp(Math.max(y - (chat.barTop - 18), headY - chat.barTop * 0.5), 0, h * 0.45);
+    wantRight = THREE.MathUtils.clamp(x, edge, w - edge) - x;
+  }
+  const k = 1 - Math.exp(-dt * 6);
+  lift += (wantUp - lift) * k;
+  slide += (wantRight - slide) * k;
+  if (!selected && Math.abs(lift) < 0.05 && Math.abs(slide) < 0.05) lift = slide = 0;
+  if (lift) camera.translateY(-lift * liftUnit);
+  if (slide) camera.translateX(-slide * liftUnit);
+}
+let liftUnit = 0;                 // world units per pixel at the selected person's depth
+const camDir = new THREE.Vector3();
 
 // ---------- Touch and mouse ----------
 
@@ -222,18 +294,88 @@ canvas.addEventListener('wheel', e => {
 //   lookYaw is set here: how far the body should twist toward the viewer (characters.js applies it)
 let people = [];
 let cast = null;
+let director = null;      // the office routine (director.js); created after build()
+let chat = null;          // the talk bar, bubbles and settings (chat.js); created after build()
+const selectListeners = new Set();   // called with the person (or null) after every selection change
 let world = null;
 let office = null;
 let selected = null;
 const raycaster = new THREE.Raycaster();
 const card = document.getElementById('card');
 
+// A tap picks a person in two steps. First on the screen: the nearest person whose head-to-waist
+// line passes within a thumb's reach of the tap, as long as their head or chest is not behind a
+// wall. Only when that finds nobody does the exact ray decide (pickByRay). Tapping the selected
+// person again says goodbye; a miss close to them is ignored, so a clumsy tap does not cut them off.
+const PICK_PX = 28;       // how far from the body line a tap may land, at least
+const KEEP_PX = 40;       // a miss this close to the selected person does not end the conversation
+const ndc = new THREE.Vector2();
+const pA = new THREE.Vector3(), pB = new THREE.Vector3();
+let solid = [];
+
+// Distance in pixels from the point (x, y) to the line between world points a and b on screen
+// (both are overwritten). Infinity when the line is behind the camera.
+function screenDistance(x, y, a, b, r) {
+  a.project(camera); b.project(camera);
+  if (a.z > 1 || b.z > 1) return Infinity;
+  const ax = r.left + (a.x * 0.5 + 0.5) * r.width, ay = r.top + (0.5 - a.y * 0.5) * r.height;
+  const bx = r.left + (b.x * 0.5 + 0.5) * r.width, by = r.top + (0.5 - b.y * 0.5) * r.height;
+  const dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
+  const t = len ? THREE.MathUtils.clamp(((x - ax) * dx + (y - ay) * dy) / len, 0, 1) : 0;
+  return Math.hypot(x - ax - dx * t, y - ay - dy * t);
+}
+// Pixels per metre at a world point: the reach around a person grows as the camera comes closer.
+function pxPerMetre(point, r) {
+  const depth = pA.copy(point).sub(camera.position).dot(camera.getWorldDirection(camDir));
+  return depth > 0 ? r.height / (2 * depth * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) : 0;
+}
+// True when no wall or furniture is in front of this world point, seen from the camera.
+function inView(point) {
+  const far = point.distanceTo(camera.position);
+  raycaster.set(camera.position, pA.copy(point).sub(camera.position).normalize());
+  const hit = raycaster.intersectObjects(solid, false)[0];
+  return !hit || hit.distance > far - 0.3;
+}
+
+function pickOnScreen(x, y, r) {
+  let best = null, bestD = Infinity;
+  for (const p of people) {
+    p.head.getWorldPosition(headAt);
+    const reach = Math.max(PICK_PX, pxPerMetre(headAt, r) * 0.3);
+    const d = screenDistance(x, y, pA.copy(headAt).setY(headAt.y + 0.3), pB.copy(headAt).setY(headAt.y - 0.5), r);
+    if (d > reach || d >= bestD) continue;
+    p.head.getWorldPosition(headAt);
+    headAt.y += 0.14;
+    let seen = inView(headAt);
+    if (!seen) { headAt.y -= 0.45; seen = inView(headAt); }
+    if (seen) { best = p; bestD = d; }
+  }
+  return best;
+}
+
+// Is this point close to the selected person on screen, anywhere from hair to feet?
+function nearSelected(x, y, r) {
+  if (!selected) return false;
+  selected.head.getWorldPosition(headAt);
+  const reach = Math.max(KEEP_PX, pxPerMetre(headAt, r) * 0.45);
+  selected.root.getWorldPosition(pB);
+  return screenDistance(x, y, pA.copy(headAt).setY(headAt.y + 0.3), pB, r) < reach;
+}
+
 function tap(x, y) {
   const r = canvas.getBoundingClientRect();
-  const ndc = new THREE.Vector2(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1);
+  camera.updateMatrixWorld();
+  solid = world.children.filter(o => o.isMesh && !o.material.transparent && o.material.blending === THREE.NormalBlending);
+  const person = pickOnScreen(x, y, r) || pickByRay(x, y, r);
+  solid = [];
+  if (!person && nearSelected(x, y, r)) return;
+  select(person === selected ? null : person);
+}
+
+function pickByRay(x, y, r) {
+  ndc.set(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   // Scenery in front of a person blocks the tap: find the nearest solid static surface on the ray.
-  const solid = world.children.filter(o => o.isMesh && !o.material.transparent && o.material.blending === THREE.NormalBlending);
   const wall = raycaster.intersectObjects(solid, false)[0]?.distance ?? Infinity;
   let person = null;
   for (const p of people) {
@@ -245,16 +387,45 @@ function tap(x, y) {
     const at = body ? body.distance : (boxHits[0].distance + boxHits[boxHits.length - 1].distance) / 2;
     if (at - 0.05 < wall && (!person || at < person.at)) person = { p, at };
   }
-  select(person && person.p === selected ? null : person?.p ?? null);
+  return person ? person.p : null;
 }
 
 function select(person) {
-  selected = person;
+  person = person || null;
+  const was = selected;
+  if (person !== was) {
+    // The view from before the conversation is kept, and given back when it ends.
+    if (person && !was) { before.zoom = goal.zoom; before.pan.copy(pan); }
+    selected = person;
+    if (person) {
+      goal.zoom = Math.min(goal.zoom, TALK_ZOOM);
+      pan.set(0, 0, 0);
+      person.head.getWorldPosition(talkFocus);
+    } else {
+      goal.zoom = before.zoom;
+      pan.copy(before.pan);
+    }
+    glide = 1.2;
+    clampGoal();
+  }
   card.classList.toggle('on', !!person);
   if (person) {
     document.getElementById('card-name').textContent = person.name;
     document.getElementById('card-role').textContent = person.role;
   }
+  for (const fn of selectListeners) fn(person);
+}
+
+// A soft ring on the floor under the selected person, so it is clear on the canvas who is listening.
+// It is made in build() and only moved and scaled here.
+let ring = null;
+function placeRing(t, dt) {
+  if (!ring) return;
+  const want = selected ? 1 : 0, s = ring.scale.x + (want - ring.scale.x) * (1 - Math.exp(-dt * 8));
+  ring.visible = s > 0.02;
+  if (selected) { selected.root.getWorldPosition(ring.position); ring.position.y += 0.03; }
+  ring.scale.setScalar(s);
+  ring.material.emissiveIntensity = 1.3 + Math.sin(t * 3) * 0.35;
 }
 
 const lookMatrix = new THREE.Matrix4();
@@ -366,6 +537,16 @@ async function build() {
     people = cast.people;
   }
   if (!params.has('nomerge')) mergeStatic(world);
+  if (cast) {
+    // Its own material (not from the kit cache), because its glow is animated.
+    const glow = new THREE.MeshStandardMaterial({ color: '#ffc56b', emissive: '#ffc56b', emissiveIntensity: 1.3, transparent: true, opacity: 0.8, depthWrite: false, roughness: 1 });
+    ring = new THREE.Mesh(new THREE.RingGeometry(0.5, 0.58, 48).rotateX(-Math.PI / 2), glow);
+    ring.scale.setScalar(0);
+    ring.visible = false;
+    ring.raycast = () => {};          // never in the way of a tap
+    scene.add(ring);
+  }
+  if (cast) director = (await import('./director.js')).createDirector({ cast, L });
 }
 
 let last = performance.now();
@@ -374,9 +555,12 @@ function frame(now) {
   last = now;
   placeCamera(dt);
   camera.updateMatrixWorld();
+  if (director) director.update(now / 1000, dt);
   if (cast) cast.update(now / 1000, dt);
   turnHeads(dt);
+  placeRing(now / 1000, dt);
   renderer.render(scene, camera);
+  if (chat) chat.update();
   requestAnimationFrame(frame);
 }
 
@@ -384,14 +568,37 @@ resize();
 if (devTarget) pan.set(num('tx', HOME.target.x), num('ty', HOME.target.y), num('tz', HOME.target.z)).sub(HOME.target);
 clampGoal();
 cur.target.copy(goal.target);
-build().then(() => {
+build().then(async () => {
   // Handles for the next steps: live task cards and character states.
   //   __office.setBoardCards([{ id, col, colour, who, title }])
   //   __office.setState('jess', 'standing' | 'typing' | 'walking', opts)
+  //   __office.director (director.js: the office routine) and __office.cast (characters.js)
   window.__office = {
     THREE, renderer, scene, camera, people, goal, select, ready: true,
     setBoardCards: office?.userData.setBoardCards, setState: cast?.setState,
+    director, cast,
   };
+  // The talking part: needs the people. A failure here must not take the scene down with it.
+  if (people.length) {
+    try {
+      const [{ initChat }, { createBrain }, { createVoice }] = await Promise.all([import('./chat.js'), import('./brain/index.js'), import('./voice.js')]);
+      const brain = createBrain(), voice = createVoice();
+      chat = initChat({
+        people, camera, canvas, select, director, brain, voice,
+        onSelect: fn => { selectListeners.add(fn); return () => selectListeners.delete(fn); },
+      });
+      //   __office.chat.say('jess', 'hello')   as if the owner typed it; also open(id), close(), active
+      Object.assign(window.__office, { chat, brain, voice });
+    } catch (err) {
+      console.error(err);
+    }
+  }
+  // Nobody to talk to (only=office, only=street, or the talking part failed): no hint, no settings.
+  if (!chat) {
+    document.getElementById('hint')?.classList.add('gone');
+    const gear = document.getElementById('settings-btn');
+    if (gear) gear.hidden = true;
+  }
   requestAnimationFrame(frame);
 }).catch(err => {
   console.error(err);

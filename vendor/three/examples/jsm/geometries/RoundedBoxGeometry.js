@@ -1,7 +1,7 @@
 import {
 	BoxGeometry,
 	Vector3
-} from 'three';
+} from '../../../build/three.module.min.js';   // was 'three': this project uses no import map (see vendor/three/README.md)
 
 const _tempNormal = new Vector3();
 

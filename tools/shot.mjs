@@ -3,12 +3,15 @@
 //   node tools/shot.mjs <out.png> [query] [--desktop] [--tap=x,y] [--wait=ms]
 //
 // Examples:
-//   node tools/shot.mjs /tmp/a.png                          whole scene, default camera
-//   node tools/shot.mjs /tmp/b.png "only=office&zoom=0.5&az=0.9&el=0.8&tx=-2&ty=3.5&tz=-3"
-//   node tools/shot.mjs /tmp/c.png "" --tap=200,400         tap the screen at a point first
+//   node tools/shot.mjs out/a.png                          whole scene, default camera
+//   node tools/shot.mjs out/b.png "only=office&zoom=0.5&az=0.9&el=0.8&tx=-2&ty=3.5&tz=-3"
+//   node tools/shot.mjs out/c.png "" --tap=200,400         tap the screen at a point first
+//   node tools/shot.mjs out/d.png "brain=fake&routine=fast" --wait=8000
 //
-// Prints console errors, draw calls, triangles and frame time. The page loads three.js from a CDN
-// that this machine cannot reach, so those requests are answered from node_modules instead.
+// The query is the page's URL parameters (see the header of src/main.js). Prints console errors,
+// draw calls and triangles. Everything the page needs is in the project (three.js is vendored), so
+// no network is used. The page is served from a throwaway server on 127.0.0.1 that only hands out
+// the project's own files. Needs Playwright (npm install).
 
 import { createRequire } from 'node:module';
 const { chromium } = createRequire(import.meta.url)('playwright');
@@ -22,13 +25,26 @@ const [out, query = ''] = process.argv.slice(2).filter(a => !a.startsWith('--'))
 const flag = name => process.argv.find(a => a.startsWith(`--${name}`))?.split('=')[1];
 if (!out) { console.error('usage: node tools/shot.mjs <out.png> [query] [--desktop] [--tap=x,y]'); process.exit(1); }
 
-const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png' };
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json', '.wasm': 'application/wasm' };
+// A small static server for the project folder, for this machine only (127.0.0.1). It serves
+// regular files inside the project and nothing else: no folders, no dot-files or dot-folders
+// (.git), no node_modules, and nothing outside the project.
 const server = http.createServer((req, res) => {
-  const file = path.join(root, decodeURIComponent(req.url.split('?')[0]).replace(/^\/$/, '/index.html'));
-  if (!file.startsWith(root) || !fs.existsSync(file)) { res.writeHead(404); res.end(); return; }
+  const deny = () => { res.writeHead(404); res.end(); };
+  let rel;
+  try { rel = decodeURIComponent(req.url.split('?')[0]); } catch (err) { return deny(); }
+  if (rel === '/') rel = '/index.html';
+  const file = path.resolve(root, '.' + path.posix.normalize('/' + rel));
+  if (!file.startsWith(root + path.sep)) return deny();
+  const parts = path.relative(root, file).split(path.sep);
+  if (parts.some(part => part.startsWith('.') || part === 'node_modules')) return deny();
+  let stat;
+  try { stat = fs.statSync(file); } catch (err) { return deny(); }
+  if (!stat.isFile()) return deny();
   res.writeHead(200, { 'content-type': types[path.extname(file)] || 'application/octet-stream' });
-  fs.createReadStream(file).pipe(res);
-}).listen(0);
+  fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+}).listen(0, '127.0.0.1');
+await new Promise(resolve => server.once('listening', resolve));
 const port = server.address().port;
 
 const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
@@ -40,13 +56,7 @@ const page = await browser.newPage({
 const problems = [];
 page.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') problems.push(`${m.type()}: ${m.text()}`); });
 page.on('pageerror', e => problems.push(`pageerror: ${e.message}`));
-await page.route('https://cdn.jsdelivr.net/npm/three@0.170.0/**', route => {
-  const rel = new URL(route.request().url()).pathname.replace('/npm/three@0.170.0/', '');
-  route.fulfill({ path: path.join(root, 'node_modules/three', rel), contentType: 'text/javascript' });
-});
-await page.route('https://fonts.googleapis.com/**', r => r.fulfill({ body: '', contentType: 'text/css' }));
-
-await page.goto(`http://localhost:${port}/?${query}`);
+await page.goto(`http://127.0.0.1:${port}/?${query}`);
 await page.waitForFunction(() => window.__office, null, { timeout: 60000 });
 const state = await page.evaluate(() => ({ ready: window.__office.ready, error: window.__office.error }));
 if (!state.ready) problems.push(`scene failed: ${state.error}`);

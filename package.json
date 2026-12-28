@@ -1,14 +1,11 @@
 {
   "name": "ai-office",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "private": true,
+  "description": "A low-poly 3D diorama of a small office whose three people can be talked to. A static page: no build step and no server.",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "shot": "node tools/shot.mjs"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
   "dependencies": {
     "three": "^0.170.0"
   }

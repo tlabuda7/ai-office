@@ -1,35 +1,62 @@
-// The three people of the office: Wout (standing by the board), Jess and Enow (seated, typing).
+// The three people of the office and their swivel chairs: Wout, Jess and Enow.
 //
 // Each person is a small rig of named joints (Groups). Geometry hangs off the joints and is
-// baked to one vertex-coloured mesh per joint, so a person is about 17 draw calls.
+// baked to one vertex-coloured mesh per joint, so a person is about 20 draw calls (plus a chair).
 //
 //   root                      feet on the floor at y = 0, front is +z
 //   └ hips                    pelvis; moves up/down with the pose
 //     ├ spine                 waist pivot, carries the belly part of the top
 //     │ └ chest               ribcage pivot, carries the upper top
 //     │   ├ head              pivot at the base of the neck (main.js turns this one)
-//     │   │ └ skull           inner group for idle head motion; holds face, hair, glasses
-//     │   │   └ eyes          scaled in y to blink
-//     │   └ shoulderL/R → elbowL/R → handL/R
+//     │   │ └ skull           inner group for idle head motion, nods and glances; holds the face
+//     │   │   ├ eyes          scaled in y to blink
+//     │   │   └ mouth         a dark mouth, scaled in y to open while talking
+//     │   └ shoulderL/R → elbowL/R → handL/R   (handR holds the cup, hidden unless drinking)
 //     └ legL/R → kneeL/R → footL/R
 //
 // L is the person's left (+x), R their right (-x). Limbs hang along -y from their joint.
 // Sign conventions: rotation.x < 0 swings a limb forward (+z); for the spine and the head,
 // rotation.x > 0 leans / looks down and forward.
 //
-// Poses are functions that only set joint transforms (poseStanding, poseSeatedTyping, poseWalking,
-// plus each person's own tweaks in rig.poses). update() adds breathing, typing and blinking on top
-// of the values a pose stored in rig.rest.
+// How a frame is posed: a pose function sets every joint once and the result is stored in
+// rig.rest. Each frame update() starts from rest, adds the idle motion of the current mode
+// (breathing, typing, walk cycle), then slerps "key poses" on top by a weight (rig.ov: hands in
+// the lap, hand to chin, talking gestures, stretch, cup hold / sip / fill), and finally blends
+// from the previous pose while a change is in progress. Nothing in update() allocates.
 //
-// buildCharacters returns { group, people, update(t, dt), setState(id, state, opts) }:
-//   setState('jess', 'typing', { desk: 'jess' })            sit at a desk and type (default: their own)
-//   setState('wout', 'standing', { spot: 'middle' })        stand at a named L.spots entry or { x, z, faceY }
-//   setState('enow', 'walking', { to: 'board', then: 'standing' })   walk there in a straight line, then switch
-// Every change blends from the current pose over opts.blend seconds (default 0.45). Walking does
-// not avoid furniture; the caller picks sensible way points.
+// buildCharacters(kit, L) returns:
+//
+//   group, people            the scene group and [{ id, name, role, root, head, headRest, hit, lookYaw }]
+//   update(t, dt)            call every frame
+//   setState(id, state, opts) -> boolean. Everything walks: a person who is seated swivels the
+//                            chair out and gets up first, and routes follow L.nav around furniture.
+//     'typing'                 go to their own desk (from anywhere), sit down, swivel in and type
+//     'walking'  { to, then, thenOpts }   walk to a named L.nav node / L.spots entry, then switch to
+//                              `then` (default 'standing'); the spot's faceY is used unless
+//                              thenOpts.faceY is given
+//     'standing' { weight, faceY }        stand relaxed where they are (gets up first if seated)
+//     'chatting' { weight, faceY }        relaxed conversational stance, shifts weight now and then;
+//                              combine with setMood 'talking' / 'listening' for the gestures
+//     'looking'  { variant: 'hips' | 'back', headPitch, faceY }   hands on hips or behind the back
+//     'drinking' { faceAfter }            at the cooler: reaches for the tap, a cup appears, turns
+//                              to faceAfter and sips now and then (Wout fills his own mug)
+//     'stretching'             a few seconds of arms-overhead stretch with a yawn, seated or
+//                              standing, then back to the state before
+//   info(id) -> { state, busy, seated, at }   state is the last requested state, busy is true
+//                            while walking / sitting / getting up / turning, at is the nav node
+//                            they stand on (null while between nodes). The object is reused.
+//   engage(id) / release(id) the viewer is talking to them: they stop where they are (finish
+//                            sitting down or getting up if in the middle of it), stop typing and
+//                            turn toward the camera. The direction comes from person.lookYaw,
+//                            which main.js sets for the selected person: seated people swivel
+//                            their chair, standing people turn on the spot.
+//   setMood(id, mood)        'listening' (nods) | 'thinking' (hand to chin, glance aside, weight
+//                            shift) | 'talking' (hand gestures, mouth, head bob) | null.
+//                            Works on top of any state, seated or standing.
+//   halt(id)                 stop walking and stand (used when plans change)
 
 import { deskToWorld } from './layout.js';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { mergeGeometries } from '../vendor/three/examples/jsm/utils/BufferGeometryUtils.js';
 
 export function buildCharacters(kit, L) {
   const { mat, box, cyl, ball, mesh, group, THREE } = kit;
@@ -144,11 +171,27 @@ export function buildCharacters(kit, L) {
     joint('head', j.chest, [0, T - chestY, 0]);
     j.head.rotation.order = 'YXZ';               // yaw first, then pitch
     joint('skull', j.head, [0, 0, 0]);
-    const rig = { id: s.id, s, root, j, T, chestY, spineY, rest: {}, phase: s.phase || 0, props: {}, ik: null, look: 0, blend: 1, walk: null, headRest: new THREE.Quaternion() };
+    const rig = {
+      id: s.id, s, root, j, T, chestY, spineY, phase: s.phase || 0, props: {}, headRest: new THREE.Quaternion(), desk: L.desks[s.id],
+      rest: {}, from: {}, keys: {}, ik: null, look: 0, blend: 1, blendTime: 0.45, poseOpts: {}, weight: 'R',
+      // what they are doing: requested state, pose in use, queued steps, mood
+      state: 'typing', base: 'typing', mode: 'typing', steps: [], pending: null, mood: null, engaged: false, prevState: 'typing',
+      // the chair: seated, how far onto the seat (0 beside it, 1 on it), chair angle from facing the desk
+      seated: true, seatK: 1, seatDir: 0, swivel: 0, swivelTarget: 0,
+      // walking: route, where on the nav graph, speed, turn rate, walk-cycle phase and stride
+      walk: null, dest: null, nav: { at: null, a: 'side:' + s.id, b: 'side:' + s.id }, speed: 0, yawRate: 0, turnTo: null, gait: 0, stride: 0,
+      cadence: (PI * 2) / (4 * (s.upperLeg + s.lowerLeg + s.ankleH) * Math.sin(0.45)),
+      // animation timers and eased amounts
+      drinkT: 0, stretchT: -1, shiftAt: 0, typing: 1, mouth: 0, skx: 0, sky: 0,
+      ov: { lap: { w: 0 }, chin: { w: 0 }, gestL: { w: 0 }, gestR: { w: 0 }, stretch: { w: 0 }, hold: { w: 0 }, sip: { w: 0 }, fill: { w: 0 } },
+      info: { state: 'typing', busy: false, seated: true, at: null },
+    };
     // How this person stands and types; the blocks below override these with personal touches.
     rig.poses = {
       standing: o => poseStanding(rig, { weight: 'R', ...o }),
-      typing: (d, o) => poseSeatedTyping(rig, { seatH: L.seat.h, keyY: d.topH + 0.05, keyZ: L.seat.z - 0.3, lean: 0.15, ...s.seated, ...o }),
+      typing: (d, o) => poseSeatedTyping(rig, { seatH: L.seat.h, keyY: d.topH + 0.05, keyZ: L.seat.z - 0.3, lean: 0.15, ...s.seated, ...o }),      chatting: o => rig.poses.standing({ weight: 'L', ...o }),
+      drinking: o => rig.poses.standing({ weight: 'R', ...o }),
+      looking: o => { poseStanding(rig, { weight: 'R', headPitch: -0.1, ...o }); if (o.variant === 'back') handsBehind(rig); else handsOnHips(rig); },
     };
 
     // Torso outline at a height above the hip joint: half width, half depth, forward offset.
@@ -289,6 +332,13 @@ export function buildCharacters(kit, L) {
     for (const sx of [1, -1]) box(0.022, 0.062, 0.036, skinDark, { parent: sk, pos: [sx * hw * 0.99, n + hh * 0.43, -hd * 0.06], rot: [0.15, sx * 0.35, 0], bevel: 0.009 });
     box(0.03, 0.05, 0.034, skinDark, { parent: sk, pos: [0, n + hh * 0.37, front(0.37) + 0.006], rot: [-0.3, 0, 0], bevel: 0.01 });
     box(0.05, 0.011, 0.012, mat(c.lips), { parent: sk, pos: [0, n + hh * 0.2, front(0.2) - 0.001], bevel: 0.004 });
+    // The open mouth: a dark shape hanging from the lip line, scaled in y by update() while talking.
+    const mouth = group({ parent: sk, pos: [0, n + hh * 0.2 - 0.002, front(0.2) + 0.0045], name: 'mouth' });
+    mouth.userData.joint = true;
+    mouth.visible = false;
+    j.mouth = mouth;
+    box(0.04, 0.03, 0.008, mat('#3b1614', { rough: 0.5 }), { parent: mouth, pos: [0, -0.015, 0], bevel: 0.003, shadow: false });
+    box(0.026, 0.008, 0.009, mat('#f3ede2', { rough: 0.5 }), { parent: mouth, pos: [0, -0.005, 0.001], bevel: 0, shadow: false });
     // Brows in the hair colour.
     const brow = mat(c.brow);
     for (const sx of [1, -1]) box(0.046, 0.01, 0.014, brow, { parent: sk, pos: [sx * hw * 0.42, n + hh * 0.595, front(0.595) - 0.006], rot: [0, sx * 0.18, sx * 0.1], bevel: 0.004 });
@@ -304,20 +354,26 @@ export function buildCharacters(kit, L) {
   }
 
   // ---------- Pose helpers ----------
+  // The reach and hand helpers also run every frame (typing hands while the body twists), so
+  // they work in the scratch objects below and never allocate.
 
-  const q1 = new THREE.Quaternion(), q2 = new THREE.Quaternion();
+  const qa = new THREE.Quaternion(), qb = new THREE.Quaternion(), qc = new THREE.Quaternion(), qd = new THREE.Quaternion();
+  const va = V(0, 0, 0), vb = V(0, 0, 0), vc = V(0, 0, 0), vd = V(0, 0, 0), ve = V(0, 0, 0), vf = V(0, 0, 0);
+  const ma = new THREE.Matrix4(), ea = new THREE.Euler();
 
-  // Orientation of a joint's parent relative to the person's root.
-  function parentQuat(rig, joint) {
+  // Orientation of a joint's parent relative to the person's root, written to `out`.
+  function parentQuat(rig, joint, out) {
     rig.root.updateMatrixWorld(true);
-    rig.root.getWorldQuaternion(q1).invert();
-    return q1.multiply(joint.parent.getWorldQuaternion(q2)).clone();
+    rig.root.getWorldQuaternion(qa).invert();
+    return out.copy(qa).multiply(joint.parent.getWorldQuaternion(qb));
   }
   // Give a joint an orientation expressed in root space (used to keep feet flat and hands level).
   function orientInRoot(rig, joint, q) {
-    joint.quaternion.copy(parentQuat(rig, joint).invert().multiply(q));
+    parentQuat(rig, joint, qc).invert();
+    joint.quaternion.copy(qc.multiply(q));
   }
-  const flatFoot = (rig, side, yaw = 0) => orientInRoot(rig, rig.j['foot' + side], new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0)));
+  const rootQuat = (x, y, z, order = 'XYZ') => qd.setFromEuler(ea.set(x, y, z, order));
+  const flatFoot = (rig, side, yaw = 0) => orientInRoot(rig, rig.j['foot' + side], rootQuat(0, yaw, 0));
 
   // Two-bone reach: put the wrist at a point given in root space. The elbow swings toward
   // `pole` (a root-space direction). Sets the shoulder and elbow joints.
@@ -325,49 +381,61 @@ export function buildCharacters(kit, L) {
     const sh = rig.j['shoulder' + side], el = rig.j['elbow' + side];
     const a = rig.s.upperArm, b = rig.s.foreArm;
     rig.root.updateMatrixWorld(true);
-    const p = sh.parent.worldToLocal(rig.root.localToWorld(target.clone())).sub(sh.position);
-    const pl = pole.clone().applyQuaternion(parentQuat(rig, sh).invert()).normalize();
+    const p = sh.parent.worldToLocal(rig.root.localToWorld(va.copy(target))).sub(sh.position);
+    const pl = vb.copy(pole).applyQuaternion(parentQuat(rig, sh, qc).invert()).normalize();
     const c = THREE.MathUtils.clamp(p.length(), Math.abs(a - b) + 0.01, a + b - 0.004);
     const dir = p.normalize();
     const alpha = Math.acos((a * a + c * c - b * b) / (2 * a * c));
     const gamma = Math.acos((a * a + b * b - c * c) / (2 * a * b));
     const perp = pl.addScaledVector(dir, -pl.dot(dir)).normalize();
-    const upper = dir.clone().multiplyScalar(Math.cos(alpha)).addScaledVector(perp, Math.sin(alpha));
-    const y = upper.clone().negate();
-    const z = dir.clone().addScaledVector(upper, -dir.dot(upper)).normalize();
-    const x = new THREE.Vector3().crossVectors(y, z);
-    sh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
+    const upper = vc.copy(dir).multiplyScalar(Math.cos(alpha)).addScaledVector(perp, Math.sin(alpha));
+    const y = vd.copy(upper).negate();
+    const z = ve.copy(dir).addScaledVector(upper, -dir.dot(upper)).normalize();
+    const x = vf.crossVectors(y, z);
+    sh.quaternion.setFromRotationMatrix(ma.makeBasis(x, y, z));
     el.rotation.set(-(PI - gamma), 0, 0);
   }
 
   // Hand flat, palm down, fingers pointing along root +z (with optional yaw and downward pitch).
+  const PALM = {
+    L: new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(V(0, 1, 0), V(0, 0, -1), V(-1, 0, 0))),
+    R: new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(V(0, -1, 0), V(0, 0, -1), V(1, 0, 0))),
+  };
   function palmDown(rig, side, yaw = 0, pitch = 0) {
-    const sx = side === 'L' ? 1 : -1;
-    const m = new THREE.Matrix4().makeBasis(V(0, sx, 0), V(0, 0, -1), V(-sx, 0, 0));
-    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ')).multiply(new THREE.Quaternion().setFromRotationMatrix(m));
-    orientInRoot(rig, rig.j['hand' + side], q);
+    orientInRoot(rig, rig.j['hand' + side], rootQuat(pitch, yaw, 0, 'YXZ').multiply(PALM[side]));
   }
 
-  // Hand upright like holding a cup: thumb up, fingers pointing forward, turned inward by yaw.
-  function thumbUp(rig, side, yaw = 0) {
+  // Hand upright like holding a cup: thumb up, fingers pointing forward, turned inward by yaw,
+  // then tipped about the root's x axis by tilt (negative tips the cup toward the face).
+  const THUMB = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(V(1, 0, 0), V(0, 0, -1), V(0, 1, 0)));
+  function thumbUp(rig, side, yaw = 0, tilt = 0) {
     const sx = side === 'L' ? 1 : -1;
-    const m = new THREE.Matrix4().makeBasis(V(1, 0, 0), V(0, 0, -1), V(0, 1, 0));
-    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, -sx * yaw, 0)).multiply(new THREE.Quaternion().setFromRotationMatrix(m));
-    orientInRoot(rig, rig.j['hand' + side], q);
+    orientInRoot(rig, rig.j['hand' + side], rootQuat(tilt, -sx * yaw, 0, 'XYZ').multiply(THUMB));
   }
+
+  // A point of a joint's local space, in root space (allocates; for pose time only).
+  const inRoot = (rig, joint, x, y, z) => { rig.root.updateMatrixWorld(true); return rig.root.worldToLocal(joint.localToWorld(V(x, y, z))); };
+
+  // Joints that poses and blends drive. The head pivot belongs to main.js; skull, eyes and mouth
+  // are animated directly in update().
+  const BODY = ['hips', 'spine', 'chest', 'shoulderL', 'elbowL', 'handL', 'shoulderR', 'elbowR', 'handR', 'legL', 'kneeL', 'footL', 'legR', 'kneeR', 'footR'];
+  const ARM = { L: ['shoulderL', 'elbowL', 'handL'], R: ['shoulderR', 'elbowR', 'handR'] };
+  const ARMS = [...ARM.L, ...ARM.R];
 
   // Zero every joint (a neutral A-pose), ready for a pose function to fill in.
   function resetPose(rig) {
     const { j, s } = rig;
-    for (const k in j) if (k !== 'head' && k !== 'eyes') j[k].rotation.set(0, 0, 0);
+    for (const k of BODY) j[k].rotation.set(0, 0, 0);
     j.hips.position.set(0, s.hipH, 0);
-    j.skull.rotation.set(0, 0, 0);
   }
 
   // Remember what the pose set, so update() can add small motions on top of it.
   function storeRest(rig, mode) {
     rig.mode = mode;
-    for (const k in rig.j) rig.rest[k] = { q: rig.j[k].quaternion.clone(), p: rig.j[k].position.clone(), rx: rig.j[k].rotation.x, ry: rig.j[k].rotation.y };
+    for (const k of BODY) {
+      const r = rig.rest[k] || (rig.rest[k] = { q: new THREE.Quaternion(), p: V(0, 0, 0), rx: 0, ry: 0 });
+      r.q.copy(rig.j[k].quaternion); r.p.copy(rig.j[k].position); r.rx = rig.j[k].rotation.x; r.ry = rig.j[k].rotation.y;
+    }
     rig.headRest.copy(rig.j.head.quaternion);
     fitHit(rig);
   }
@@ -407,6 +475,35 @@ export function buildCharacters(kit, L) {
     rig.root.updateMatrixWorld(true);
     const sole = rig.root.worldToLocal(j['foot' + W].getWorldPosition(V(0, 0, 0))).y - rig.s.ankleH;
     j.hips.position.y -= sole;
+  }
+
+  // Arm variations on a standing pose.
+  function handsOnHips(rig) {
+    const { j, s } = rig, y = j.hips.position.y;
+    for (const [side, sx] of [['L', 1], ['R', -1]]) {
+      reach(rig, side, V(j.hips.position.x + sx * (s.hipW + 0.04), y + 0.09, -0.01), V(sx, 0.15, -0.8));
+      orientInRoot(rig, j['hand' + side], rootQuat(0.25, sx * 0.5, sx * 0.3));
+    }
+  }
+  function handsBehind(rig) {
+    const { j, s } = rig, y = j.hips.position.y;
+    for (const [side, sx] of [['L', 1], ['R', -1]]) {
+      reach(rig, side, V(j.hips.position.x + sx * 0.05, y + 0.02, -s.hipD - 0.05), V(sx, -0.1, -0.6));
+      orientInRoot(rig, j['hand' + side], rootQuat(-0.2, sx * 1.4, 0));
+    }
+  }
+  // Hand tucked into a front pocket at the belly (a hoodie pocket).
+  function handInFrontPocket(rig, side) {
+    const { j, s } = rig, sx = side === 'L' ? 1 : -1;
+    reach(rig, side, V(j.hips.position.x + sx * 0.085, j.hips.position.y + 0.13, s.waistD + 0.045), V(sx, -0.5, -0.5));
+    orientInRoot(rig, j['hand' + side], rootQuat(0.5, -sx * 1.25, 0, 'YXZ'));
+  }
+  // Wrist to the chin, knuckles under the jaw. Uses wherever the head is right now.
+  function handToChin(rig, side) {
+    const { j, s } = rig, sx = side === 'L' ? 1 : -1;
+    const chin = inRoot(rig, j.skull, sx * 0.02, s.neck - 0.005, s.headD * 0.55);
+    reach(rig, side, chin.add(V(sx * 0.035, -0.105, 0.02)), V(sx * 0.35, -1, 0.5));
+    orientInRoot(rig, j['hand' + side], rootQuat(PI + 0.35, sx * 0.5, -sx * 0.25, 'YXZ'));
   }
 
   // Seated on a chair whose seat is seatH above the floor, wrists resting at the keyboard.
@@ -454,24 +551,72 @@ export function buildCharacters(kit, L) {
     j.head.rotation.set(0, 0, 0);
   }
 
-  // Put a person somewhere in a state, instantly: root transform, joints, and the stored rest.
-  function applyState(rig, state, o = {}) {
-    const root = rig.root;
+  // ---------- Key poses ----------
+  // A key is a set of joint orientations that update() slerps toward by a weight (rig.ov).
+
+  // Record what fn() does to some joints as the key `name`, then put the joints back.
+  function captureKey(rig, name, joints, fn) {
+    const j = rig.j, keep = joints.map(k => j[k].quaternion.clone());
+    fn();
+    const key = rig.keys[name] = {};
+    joints.forEach((k, i) => { key[k] = j[k].quaternion.clone(); j[k].quaternion.copy(keep[i]); });
+  }
+  // A key from plain joint rotations: { joint: [x, y, z] }.
+  function eulerKey(rig, name, table) {
+    const key = rig.keys[name] = {};
+    for (const k in table) key[k] = new THREE.Quaternion().setFromEuler(new THREE.Euler(...table[k]));
+  }
+  // Keys that do not depend on the pose: talking gestures and the stretch.
+  function fixedKeys(rig) {
+    eulerKey(rig, 'gestL', { shoulderL: [-0.6, 0.25, 0.16], elbowL: [-1.45, 0, 0], handL: [0, 1.0, 0] });
+    eulerKey(rig, 'gestR', { shoulderR: [-0.6, -0.25, -0.16], elbowR: [-1.45, 0, 0], handR: [0, -1.0, 0] });
+    eulerKey(rig, 'stretch', {
+      spine: [-0.1, 0, 0], chest: [-0.2, 0, 0],
+      shoulderL: [-2.75, 0, 0.3], shoulderR: [-2.75, 0, -0.3], elbowL: [-0.5, 0, 0], elbowR: [-0.5, 0, 0], handL: [0, 0, 0], handR: [0, 0, 0],
+    });
+  }
+  // Keys that are solved against the pose just set: call after the pose function, before storeRest.
+  function poseKeys(rig, state) {
+    const { j, s } = rig;
+    delete rig.keys.lap; delete rig.keys.hold; delete rig.keys.sip; delete rig.keys.fill;
     if (state === 'typing') {
-      const d = L.desks[o.desk || rig.id] || L.desks[rig.id], p = deskToWorld(d, L.seat.x, 0, L.seat.z);
-      root.position.set(p[0], p[1], p[2]);
-      root.rotation.set(0, d.rotY + PI, 0);
-      rig.poses.typing(d, o);
-      storeRest(rig, rig.typingMode || 'typing');
-    } else {
-      const spot = typeof o.spot === 'string' ? L.spots[o.spot] : o.spot;
-      if (spot) {
-        root.position.set(spot.x, L.office.floorY, spot.z);
-        root.rotation.set(0, spot.faceY ?? root.rotation.y, 0);
-      }
-      if (state === 'walking') poseWalking(rig); else rig.poses.standing(o);
-      storeRest(rig, state === 'walking' ? 'walking' : 'standing');
+      // Hands resting on the thighs, for when the chair is turned away from the desk.
+      captureKey(rig, 'lap', ARMS, () => {
+        for (const [side, sx] of [['L', 1], ['R', -1]]) {
+          reach(rig, side, V(sx * 0.11, rig.seatH + 0.21, 0.2), V(sx * 0.9, -0.5, -0.7));
+          palmDown(rig, side, -sx * 0.4, 0.3);
+        }
+      });
     }
+    if (state === 'drinking') {
+      const sy = inRoot(rig, j.shoulderR, 0, 0, 0).y;
+      // The cup sits at about (0.05, 0.01, 0.06) from the wrist in the thumb-up grip.
+      captureKey(rig, 'hold', ARM.R, () => { reach(rig, 'R', V(-0.14, sy - 0.2, 0.2), V(-0.6, -1, -0.3)); thumbUp(rig, 'R', 0.55); });
+      captureKey(rig, 'fill', ARM.R, () => { reach(rig, 'R', V(L.spots.cooler.x - L.cooler.x - 0.115, L.cooler.tapH - 0.13, 0.27), V(-0.7, -1, -0.2)); thumbUp(rig, 'R', 0.05); });
+      const mouth = inRoot(rig, j.skull, 0, s.neck + s.headH * 0.2, s.headD);
+      captureKey(rig, 'sip', ARM.R, () => { reach(rig, 'R', mouth.add(V(-0.085, -0.035, 0.07)), V(-0.5, -1, 0.1)); thumbUp(rig, 'R', 1.15, -0.45); });
+    }
+    chinKey(rig, state);
+  }
+  // The thinking hand: the right one, or the left while the right holds a cup.
+  function chinKey(rig, state = rig.base) {
+    const side = state === 'drinking' ? 'L' : 'R';
+    captureKey(rig, 'chin', ARM[side], () => handToChin(rig, side));
+  }
+
+  // Set every joint for a state, solve its keys and store the result as the rest pose.
+  // The head pivot is left as it was (main.js eases it toward rig.headRest).
+  const headKeep = new THREE.Quaternion();
+  function applyState(rig, state, o = {}) {
+    headKeep.copy(rig.j.head.quaternion);
+    let mode = state;
+    if (state === 'typing') { rig.poses.typing(rig.desk, o); mode = rig.typingMode || 'typing'; }
+    else if (state === 'walking') poseWalking(rig);
+    else rig.poses[state](o);
+    poseKeys(rig, state);
+    rig.base = state;
+    storeRest(rig, mode);
+    rig.j.head.quaternion.copy(headKeep);
   }
 
   // ---------- The people ----------
@@ -481,8 +626,55 @@ export function buildCharacters(kit, L) {
   const rigs = [];
   const all = group({ name: 'characters' });
 
-  function finish(rig, name, role) {
-    for (const k in rig.j) bake(rig.j[k], k === 'eyes' ? { material: glossMat, cast: false } : { cast: !k.startsWith('hand') });
+  // Paper cup in the right hand, in the thumb-up grip (its axis is the hand's local z).
+  function addCup(rig) {
+    const hs = rig.s.handSize;
+    const cup = group({ parent: rig.j.handR, pos: [0.05 * hs, -0.06 * hs, 0.012], rot: [PI / 2, 0, 0] });
+    cup.userData.keep = true;
+    rig.props.cup = cup;
+    cyl(0.036, 0.027, 0.085, mat('#f8f4ea'), { parent: cup, seg: 8 });
+    cyl(0.037, 0.037, 0.008, mat('#e2ddd0'), { parent: cup, pos: [0, 0.04, 0], seg: 8, open: true });
+    cyl(0.031, 0.031, 0.004, mat('#8fd0f2', { rough: 0.3 }), { parent: cup, pos: [0, 0.036, 0], seg: 8 });
+  }
+
+  // Swivel office chair at the person's desk. Origin on the floor under the centre of the seat,
+  // the back on local +z. The seat surface is at L.seat.h and the back stops below shoulder height.
+  function buildChair(rig, fabricColour, arms) {
+    const d = rig.desk, at = deskToWorld(d, L.seat.x, 0, L.seat.z), sh = L.seat.h;
+    const g = group({ parent: all, pos: at, rot: [0, d.rotY, 0], name: 'chair-' + rig.id });
+    g.userData.dynamic = true;
+    const black = mat('#24242c'), grey = mat('#565a66'), steel = mat('#aab0b8'), fabric = mat(fabricColour);
+    const UPV = V(0, 1, 0);
+    const stick = (a, b, r) => {
+      const va = V(...a), vb = V(...b), c = cyl(r, r, Math.round(va.distanceTo(vb) * 1000) / 1000, black, { seg: 5, parent: g });
+      c.position.copy(va).add(vb).multiplyScalar(0.5);
+      c.quaternion.setFromUnitVectors(UPV, vb.sub(va).normalize());
+    };
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * PI * 2 + 0.3;
+      box(0.045, 0.03, 0.3, black, { parent: g, pos: [Math.sin(a) * 0.15, 0.075, Math.cos(a) * 0.15], rot: [0, a, 0], bevel: 0 });
+      ball(0.032, grey, { parent: g, pos: [Math.sin(a) * 0.29, 0.032, Math.cos(a) * 0.29], detail: 0 });
+    }
+    cyl(0.028, 0.035, 0.26, steel, { parent: g, pos: [0, 0.21, 0], seg: 6 });
+    box(0.2, 0.04, 0.24, black, { parent: g, pos: [0, sh - 0.1, 0.02], bevel: 0 });
+    box(0.48, 0.08, 0.46, fabric, { parent: g, pos: [0, sh - 0.04, 0], bevel: 0.03 });
+    // Back: a bent post and a low, slightly reclined pad.
+    stick([0, sh - 0.09, 0.14], [0, sh - 0.06, 0.29], 0.022);
+    stick([0, sh - 0.06, 0.29], [0, sh + 0.2, 0.275], 0.022);
+    box(0.44, 0.34, 0.07, fabric, { parent: g, pos: [0, sh + 0.28, 0.245], rot: [0.12, 0, 0], bevel: 0.03 });
+    if (arms) for (const s of [-1, 1]) {
+      box(0.03, 0.2, 0.03, black, { parent: g, pos: [s * 0.255, sh + 0.06, 0.05], bevel: 0 });
+      box(0.06, 0.03, 0.26, black, { parent: g, pos: [s * 0.255, sh + 0.17, 0.02], bevel: 0 });
+    }
+    bake(g);
+    rig.chair = g;
+  }
+
+  // Bake the meshes, add the tap box, the cup and the chair, and seat the person at their desk.
+  function finish(rig, name, role, chair) {
+    if (!rig.props.cup) addCup(rig);
+    rig.props.cup.visible = false;
+    for (const k in rig.j) bake(rig.j[k], k === 'eyes' || k === 'mouth' ? { material: glossMat, cast: false } : { cast: !k.startsWith('hand') });
     for (const k in rig.props) bake(rig.props[k], { cast: false });
     const hit = box(1, 1, 1, noHit, { parent: rig.root, bevel: 0, shadow: false, name: 'hit' });
     rig.hit = hit;
@@ -491,6 +683,13 @@ export function buildCharacters(kit, L) {
     rigs.push(rig);
     rig.person = { id: rig.id, name, role, root: rig.root, head: rig.j.head, headRest: rig.headRest, hit, lookYaw: 0 };
     people.push(rig.person);
+    buildChair(rig, chair.fabric, chair.arms);
+    fixedKeys(rig);
+    for (const k of BODY) rig.from[k] = { q: new THREE.Quaternion(), p: V(0, 0, 0) };
+    const d = rig.desk, seat = deskToWorld(d, L.seat.x, 0, L.seat.z), side = deskToWorld(d, L.seat.x + L.seatSide, 0, L.seat.z);
+    rig.seatX = seat[0]; rig.seatZ = seat[2]; rig.sideX = side[0]; rig.sideZ = side[2]; rig.seatYaw = d.rotY + PI;
+    rig.root.position.set(seat[0], L.office.floorY, seat[2]);
+    rig.root.rotation.set(0, rig.seatYaw, 0);
   }
 
   // ----- Wout: tall and lanky, sandy side parting, round glasses, navy cardigan -----
@@ -555,30 +754,26 @@ export function buildCharacters(kit, L) {
 
     // Mug in his right hand (the hand is thumb-up, so the mug's axis is the hand's local z).
     const mug = group({ parent: j.handR, pos: [0.05, -0.06, 0.012], rot: [PI / 2, 0, 0] });
-    mug.userData.keep = true;      // stays its own mesh so it can be hidden when he sits down to type
-    rig.props.mug = mug;
+    mug.userData.keep = true;      // stays its own mesh: it is his cup at the water cooler, hidden otherwise
+    rig.props.cup = mug;
     const ceramic = mat('#d96a4a', { rough: 0.35 });
     cyl(0.04, 0.034, 0.09, ceramic, { parent: mug, seg: 9 });
     cyl(0.033, 0.033, 0.006, mat('#3a2216', { rough: 0.3 }), { parent: mug, pos: [0, 0.043, 0], seg: 9 });
     cyl(0.041, 0.041, 0.012, mat('#f2e6d8', { rough: 0.35 }), { parent: mug, pos: [0, 0.036, 0], seg: 9, open: true });
     mesh(new THREE.TorusGeometry(0.024, 0.007, 4, 6, PI), ceramic, { parent: mug, pos: [0.036, 0, 0], rot: [0, 0, -PI / 2] });
 
-    // Standing: weight on his right leg, mug raised, left hand in the trouser pocket.
+    // Standing: weight on one leg, left hand in the trouser pocket (and the mug raised if o.mug).
     rig.poses.standing = (o = {}) => {
       poseStanding(rig, { weight: 'R', headPitch: 0.02, ...o });
-      if (o.mug !== false) {
+      if (o.mug) {
         reach(rig, 'R', V(-0.13, 1.25, 0.2), V(-0.6, -1, -0.3));
         thumbUp(rig, 'R', 0.55);
       }
-      reach(rig, 'L', V(0.095, 0.975, 0.09), V(0.7, -0.2, -1));
+      reach(rig, 'L', V(j.hips.position.x + 0.13, 0.975, 0.09), V(0.7, -0.2, -1));
       orientInRoot(rig, j.handL, new THREE.Quaternion().setFromEuler(new THREE.Euler(0.25, 0.5, -0.12)));
     };
-    // He starts by the board, chest and head turned toward it on the back wall.
-    const spot = L.spots.board;
-    const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
-    const turn = wrap(Math.atan2(L.office.board.x - 0.5 - spot.x, L.building.zMin - spot.z) - spot.faceY);   // how far the board is from straight ahead
-    applyState(rig, 'standing', { spot: 'board', twist: turn * 0.3, headYaw: turn * 0.62 });
-    finish(rig, 'Wout', 'General manager');
+    applyState(rig, 'typing');
+    finish(rig, 'Wout', 'General manager', { fabric: '#6e4634', arms: true });
   }
 
   // ----- Jess: shorter, athletic, auburn high ponytail, eucalyptus hoodie, headphones -----
@@ -634,9 +829,11 @@ export function buildCharacters(kit, L) {
     blob(0.04, 0.075, 0.036, hair, { parent: j.skull, pos: [-0.006, hy - 0.165, -hd * 1.5], rot: [-0.2, 0, -0.1] }); // tip
     for (const sx of [1, -1]) box(0.012, 0.075, 0.018, dark, { parent: j.skull, pos: [sx * rig.s.headW * 0.99, rig.skullAt(0.56).y, hd * 0.3], rot: [0.2, 0, -sx * 0.06], bevel: 0.005 });
 
+    // Chatting: both hands in the hoodie pocket.
+    rig.poses.chatting = (o = {}) => { poseStanding(rig, { weight: 'L', ...o }); handInFrontPocket(rig, 'L'); handInFrontPocket(rig, 'R'); };
     // Pose: at her desk facing the window, typing, eyes on the screen.
     applyState(rig, 'typing');
-    finish(rig, 'Jess', 'Engineer');
+    finish(rig, 'Jess', 'Engineer', { fabric: '#2c8088', arms: false });
   }
 
   // ----- Enow: broad shoulders, short black hair with a fade, mustard overshirt over a white tee -----
@@ -701,82 +898,350 @@ export function buildCharacters(kit, L) {
       orientInRoot(rig, j.handR, new THREE.Quaternion().setFromEuler(new THREE.Euler(PI + 0.35, -0.5, 0.25, 'YXZ')));
     };
     applyState(rig, 'typing');
-    finish(rig, 'Enow', 'Engineer');
+    finish(rig, 'Enow', 'Engineer', { fabric: '#a8452f', arms: false });
+  }
+
+  // ---------- Getting around ----------
+
+  const wrapAngle = a => Math.atan2(Math.sin(a), Math.cos(a));
+  const clamp = THREE.MathUtils.clamp, smooth = THREE.MathUtils.smoothstep;
+  const NODES = L.nav.nodes;
+  const LINKS = {};
+  for (const name in NODES) LINKS[name] = [];
+  for (const [a, b] of L.nav.edges) {
+    const len = Math.hypot(NODES[a].x - NODES[b].x, NODES[a].z - NODES[b].z);
+    LINKS[a].push({ to: b, len }); LINKS[b].push({ to: a, len });
+  }
+  const WALK = 1.0;          // strolling speed, metres per second
+  const SWIVEL_OUT = -PI / 2; // the chair turns to the sitter's right to let them out
+
+  // Shortest route over L.nav from where the rig is to `goal`, as [{ name, x, z, len }] (len is
+  // the distance to the next entry). Nodes other people stand on or are heading for cost extra,
+  // so routes go around them when there is another way.
+  function findPath(rig, goal) {
+    const dist = {}, prev = {}, done = {}, busy = {};
+    for (const name in NODES) dist[name] = Infinity;
+    for (const o of rigs) {
+      if (o === rig) continue;
+      if (o.dest) busy[o.dest] = true;            // also for someone who is still getting up to go there
+      if (!o.seated && o.nav.at) busy[o.nav.at] = true;
+    }
+    const p = rig.root.position, nav = rig.nav;
+    if (nav.at) dist[nav.at] = 0;
+    else for (const n of [nav.a, nav.b]) if (NODES[n]) dist[n] = Math.hypot(NODES[n].x - p.x, NODES[n].z - p.z) + (busy[n] ? 50 : 0);
+    for (;;) {
+      let u = null;
+      for (const name in dist) if (!done[name] && dist[name] < Infinity && (u === null || dist[name] < dist[u])) u = name;
+      if (u === null || u === goal) break;
+      done[u] = true;
+      for (const l of LINKS[u]) {
+        const d = dist[u] + l.len + (busy[l.to] && l.to !== goal ? 50 : 0);
+        if (d < dist[l.to]) { dist[l.to] = d; prev[l.to] = u; }
+      }
+    }
+    if (dist[goal] === Infinity) return null;
+    const names = [];
+    for (let n = goal; n !== undefined; n = prev[n]) names.unshift(n);
+    if (nav.at === names[0]) names.shift();
+    return names.map((name, i) => {
+      const a = NODES[name], b = NODES[names[i + 1]];
+      return { name, x: a.x, z: a.z, len: b ? Math.hypot(a.x - b.x, a.z - b.z) : 0 };
+    });
+  }
+
+  // Is somebody else standing on (or right next to) this way point?
+  function occupied(rig, node) {
+    for (const o of rigs) if (o !== rig && !o.seated && Math.hypot(o.root.position.x - node.x, o.root.position.z - node.z) < 0.4) return true;
+    return false;
+  }
+
+  // Move a walking rig along its path for one frame. Returns true on arrival. The body turns
+  // toward the next way point and only moves the way it faces, slower while it is still turning,
+  // and the speed eases in at the start and out at the end.
+  function advanceWalk(rig, dt) {
+    const w = rig.walk, root = rig.root, p = root.position, path = w.path, last = path.length - 1;
+    if (last < 0) return true;
+    let node = path[w.i], dx = node.x - p.x, dz = node.z - p.z, dist = Math.hypot(dx, dz);
+    // A way point counts as passed from close by, or from further off if somebody is standing on it.
+    while (w.i < last && dist < (dist < 0.9 && occupied(rig, node) ? 0.9 : 0.2)) {
+      rig.nav.a = node.name;
+      node = path[++w.i]; rig.nav.b = node.name;
+      dx = node.x - p.x; dz = node.z - p.z; dist = Math.hypot(dx, dz);
+    }
+    let remaining = dist;
+    for (let k = w.i; k < last; k++) remaining += path[k].len;
+    // No progress for a while (someone is in the way): look for another route, and after a few
+    // tries stop here rather than shuffle for ever.
+    if (remaining < w.best - 0.05) { w.best = remaining; w.since = 0; }
+    else if ((w.since += dt) > 2.5) {
+      const again = ++w.tries < 4 && rig.dest ? findPath(rig, rig.dest) : null;
+      if (!again || !again.length) { rig.nav.at = null; return true; }
+      w.path = again; w.i = 0; w.best = Infinity; w.since = 0;
+      return false;
+    }
+    const yaw = root.rotation.y, err = dist > 0.03 ? wrapAngle(Math.atan2(dx, dz) - yaw) : 0;
+    rig.yawRate = clamp(err * 7, -4.2, 4.2);
+    root.rotation.y = yaw + rig.yawRate * dt;
+    const align = Math.max(0, Math.cos(err));
+    const want = Math.min(WALK * align * align * align, Math.sqrt(2.4 * remaining) + 0.05);
+    rig.speed += clamp(want - rig.speed, -4 * dt, 1.7 * dt);
+    const step = rig.speed * dt;
+    if (w.i === last && dist <= Math.max(step, 0.015)) {
+      p.x = node.x; p.z = node.z;
+      rig.nav.at = node.name; rig.nav.a = rig.nav.b = node.name;
+      return true;
+    }
+    if (dist < 0.3) { p.x += (dx / dist) * step; p.z += (dz / dist) * step; }   // the last steps go straight in
+    else { p.x += Math.sin(root.rotation.y) * step; p.z += Math.cos(root.rotation.y) * step; }
+    // Step aside for anyone standing or walking close ahead.
+    if (remaining > 0.35) {
+      const hx = Math.sin(root.rotation.y), hz = Math.cos(root.rotation.y);
+      for (const o of rigs) {
+        if (o === rig || o.seated) continue;
+        const ox = o.root.position.x - p.x, oz = o.root.position.z - p.z, d = Math.hypot(ox, oz);
+        if (d > 0.8 || d < 0.001 || ox * hx + oz * hz < -0.1) continue;
+        const push = ((0.8 - d) / 0.8) * 1.5 * dt * (ox * hz - oz * hx >= 0 ? -1 : 1);
+        p.x += hz * push; p.z -= hx * push;
+        if (d < 0.6) rig.speed = Math.min(rig.speed, Math.max(0.2, 0.3 + (d - 0.3) * 2));   // and take it slowly
+      }
+    }
+    return false;
   }
 
   // ---------- States ----------
+  // A request becomes a short list of steps (rig.steps) that update() works through one by one:
+  //   swivel { to }      turn the chair            rise / sit     between the chair and the place beside it
+  //   walk { path }      follow way points         face { yaw }   turn on the spot
+  //   state { state, opts, blend }                 take up a pose where they stand
+  // Getting up and sitting down are never cut short; everything else can be interrupted.
 
-  function setState(id, state, o = {}) {
-    const rig = rigs.find(r => r.id === id);
-    if (!rig || !['typing', 'standing', 'walking'].includes(state)) return false;
-    const { j, root } = rig;
-    // Remember where everything is, work out the new pose, then put everything back:
-    // update() blends from the old to the new.
-    const from = {};
-    for (const k in j) from[k] = { q: j[k].quaternion.clone(), p: j[k].position.clone() };
-    const fromRoot = { p: root.position.clone(), q: root.quaternion.clone() };
-    if (rig.props.mug) rig.props.mug.visible = state !== 'typing' && o.mug !== false;
-    rig.walk = null;
-    if (state === 'walking') {
-      const to = typeof o.to === 'string' ? L.spots[o.to] : o.to;
-      if (!to) return false;
-      rig.walk = { x: to.x, z: to.z, faceY: to.faceY, then: o.then || 'standing', thenOpts: o.thenOpts || {}, phase: 0 };
-      applyState(rig, 'walking');
-    } else {
-      applyState(rig, state, o);
+  const byId = {};
+  for (const r of rigs) byId[r.id] = r;
+  const rigOf = id => byId[id];
+  const UPRIGHT = ['standing', 'chatting', 'looking', 'drinking'];
+
+  // Change pose on the spot, blending from the current one over `blend` seconds.
+  function enter(rig, state, o = {}, blend = 0.45) {
+    const j = rig.j;
+    for (const k of BODY) { rig.from[k].q.copy(j[k].quaternion); rig.from[k].p.copy(j[k].position); }
+    applyState(rig, state, o);
+    rig.poseOpts = o;
+    rig.weight = o.weight || rig.weight;
+    rig.blend = 0; rig.blendTime = blend;
+    rig.props.cup.visible = state === 'standing' && !!o.mug;
+    rig.drinkT = 0;
+    rig.shiftAt = now + 5 + ((rig.phase * 7 + now) % 5);
+    if (o.faceY !== undefined && !rig.seated) rig.turnTo = o.faceY;
+  }
+
+  function begin(rig, s) {
+    if (s.type === 'swivel') rig.swivelTarget = s.to;
+    else if (s.type === 'rise') { enter(rig, 'walking', {}, 0.85); rig.seatDir = -1; rig.speed = 0; }
+    else if (s.type === 'sit') {
+      rig.seated = true; rig.seatK = 0; rig.seatDir = 1;
+      rig.swivel = rig.swivelTarget = SWIVEL_OUT;
+      rig.turnTo = null;
+      enter(rig, 'typing', {}, 0.9);
+    } else if (s.type === 'walk') {
+      rig.walk = { path: s.path, i: 0, best: Infinity, since: 0, tries: 0 };
+      if (s.path.length) {
+        if (rig.nav.at) { rig.nav.a = rig.nav.at; rig.nav.b = s.path[0].name; rig.nav.at = null; }
+        if (rig.base !== 'walking') enter(rig, 'walking', {}, 0.3);
+      }
+    } else if (s.type === 'face') { if (rig.base !== 'walking') enter(rig, 'walking', {}, 0.3); rig.turnTo = s.yaw; }
+    else if (s.type === 'state') enter(rig, s.state, s.opts, s.blend ?? 0.5);
+  }
+
+  // One frame of the current step; true when it is finished.
+  function advance(rig, s, dt) {
+    if (s.type === 'swivel') return Math.abs(rig.swivel - s.to) < 0.03;
+    if (s.type === 'rise') return !rig.seated;
+    if (s.type === 'sit') return rig.seatK >= 1;
+    if (s.type === 'walk') { if (!advanceWalk(rig, dt)) return false; rig.walk = null; rig.dest = null; rig.speed = 0; return true; }
+    if (s.type === 'face') return rig.turnTo === null;
+    return rig.blend >= 1 && rig.turnTo === null;
+  }
+
+  function runSteps(rig, dt) {
+    const s = rig.steps[0];
+    if (!s) {
+      if (rig.pending) { const p = rig.pending; rig.pending = null; plan(rig, p.state, p.o); }
+      return;
     }
-    rig.toRoot = { p: root.position.clone(), q: root.quaternion.clone() };
-    for (const k in j) { j[k].quaternion.copy(from[k].q); j[k].position.copy(from[k].p); }
-    root.position.copy(fromRoot.p); root.quaternion.copy(fromRoot.q);
-    rig.from = from; rig.fromRoot = fromRoot;
-    rig.blend = 0;
-    rig.blendTime = o.blend ?? (state === 'walking' ? 0.2 : 0.45);
+    if (!s.on) { s.on = true; begin(rig, s); }
+    if (advance(rig, s, dt)) rig.steps.shift();
+  }
+
+  const fixed = rig => rig.steps.length > 0 && (rig.steps[0].type === 'rise' || rig.steps[0].type === 'sit') && rig.steps[0].on;
+
+  // Drop whatever is queued (not a rise or sit in progress) and stand still where they are.
+  function stopMoving(rig) {
+    rig.steps.length = 0;
+    rig.pending = null;
+    rig.walk = null; rig.dest = null; rig.speed = 0; rig.turnTo = null;
+    if (rig.seated) { rig.state = 'typing'; if (rig.base !== 'typing') enter(rig, 'typing', {}, 0.4); }
+    else if (rig.base === 'walking') { enter(rig, 'standing', {}, 0.4); rig.state = 'standing'; }
+  }
+
+  // Turn a request into steps.
+  function plan(rig, state, o = {}) {
+    const side = 'side:' + rig.id;
+    rig.steps.length = 0;
+    rig.walk = null; rig.dest = null;
+    rig.stretchT = -1;
+    rig.state = state;
+    const getUp = () => { if (rig.seated) rig.steps.push({ type: 'swivel', to: SWIVEL_OUT }, { type: 'rise' }); };
+    const walkTo = goal => {
+      // A seated person starts from the place beside their chair.
+      const at = rig.nav.at;
+      if (rig.seated) rig.nav.at = side;
+      const path = findPath(rig, goal);
+      rig.nav.at = at;
+      if (path && (path.length || rig.seated)) { rig.steps.push({ type: 'walk', path }); rig.dest = goal; }
+      return !!path;
+    };
+    if (state === 'typing') {
+      if (rig.seated) {
+        rig.swivelTarget = 0;
+        if (rig.base !== 'typing') enter(rig, 'typing', {}, 0.4);
+      } else {
+        walkTo(side);
+        rig.steps.push({ type: 'face', yaw: rig.seatYaw + SWIVEL_OUT }, { type: 'sit' }, { type: 'swivel', to: 0 });
+      }
+      return true;
+    }
+    if (state === 'walking') {
+      const to = typeof o.to === 'string' ? o.to : null, spot = L.spots[to];
+      if (!NODES[to] || to.startsWith('seat:')) return false;
+      getUp();
+      if (!walkTo(to)) { rig.steps.length = 0; return false; }
+      rig.state = o.then || 'standing';
+      rig.steps.push({ type: 'state', state: rig.state, opts: { faceY: spot?.faceY, ...o.thenOpts } });
+      return true;
+    }
+    getUp();
+    rig.steps.push({ type: 'state', state, opts: o, blend: o.blend });
     return true;
   }
 
-  // ---------- Idle life: breathing, typing fingers, weight shift, blinking, walking ----------
+  function setState(id, state, o = {}) {
+    const rig = rigOf(id);
+    if (!rig) return false;
+    if (state === 'stretching') {
+      if (rig.steps.length || rig.stretchT >= 0) return false;
+      rig.stretchT = 0; rig.prevState = rig.state; rig.state = 'stretching';
+      return true;
+    }
+    if (state !== 'typing' && state !== 'walking' && !UPRIGHT.includes(state)) return false;
+    if (state === 'walking' && (typeof o.to !== 'string' || !NODES[o.to] || o.to.startsWith('seat:'))) return false;
+    if (rig.stretchT >= 0) { rig.stretchT = -1; rig.state = rig.prevState; }
+    // In the middle of sitting down or getting up: finish that first.
+    if (fixed(rig)) { rig.steps.length = 1; rig.pending = { state, o }; rig.state = state === 'walking' ? o.then || 'standing' : state; return true; }
+    return plan(rig, state, o);
+  }
 
-  const wrapAngle = a => Math.atan2(Math.sin(a), Math.cos(a));
+  function halt(id) {
+    const rig = rigOf(id);
+    if (!rig) return;
+    if (fixed(rig)) { rig.steps.length = 1; rig.pending = null; rig.state = rig.steps[0].type === 'sit' ? 'typing' : 'standing'; }
+    else stopMoving(rig);
+  }
+
+  function engage(id) {
+    const rig = rigOf(id);
+    if (rig) rig.engaged = true;
+  }
+  function release(id) {
+    const rig = rigOf(id);
+    if (!rig) return;
+    rig.engaged = false;
+    setMood(id, null);
+    if (rig.seated && !rig.steps.length) rig.swivelTarget = 0;
+  }
+  function setMood(id, mood) {
+    const rig = rigOf(id);
+    if (!rig || rig.mood === (mood || null)) return;
+    rig.mood = mood || null;
+    if (rig.mood === 'thinking') chinKey(rig);   // solve the hand against where the head is now
+  }
+
+  function info(id) {
+    const rig = rigOf(id);
+    if (!rig) return null;
+    const i = rig.info;
+    i.state = rig.state;
+    i.busy = rig.steps.length > 0 || !!rig.pending || rig.blend < 1;
+    i.seated = rig.seated;
+    i.at = rig.seated ? 'seat:' + rig.id : rig.nav.at;
+    return i;
+  }
+
+  // While engaged: stop at the first chance, then keep turning toward the viewer. main.js gives
+  // half the angle to the camera in person.lookYaw (clamped); the chair or the feet take up
+  // whatever is more than a comfortable turn of the head and shoulders.
+  function attend(rig, dt) {
+    if (fixed(rig)) { rig.steps.length = 1; rig.pending = null; return; }
+    if (rig.stretchT >= 0) { rig.stretchT = -1; rig.state = rig.prevState; }
+    if (rig.steps.length || rig.pending || (!rig.seated && rig.base === 'walking')) stopMoving(rig);
+    if (!rig.seated && (rig.base === 'chatting' || rig.base === 'looking')) { enter(rig, 'standing', {}, 0.45); rig.state = 'standing'; }
+    const angle = 2 * (rig.person.lookYaw || 0), over = angle - clamp(angle, -0.4, 0.4);
+    if (rig.seated) rig.swivelTarget = clamp(rig.swivel + over, -1.65, 1.65);
+    else if (!(rig.base === 'drinking' && rig.drinkT < 1.6)) {
+      rig.turnTo = null;
+      rig.yawRate = clamp(over * 3, -2.6, 2.6);
+      rig.root.rotation.y += rig.yawRate * dt;
+    }
+  }
+
+  // ---------- Every frame ----------
+
+  let now = 0;
+  const qt = new THREE.Quaternion();
+  const ease = k => k * k * (3 - 2 * k);
+  // Ease a key weight toward its target and return it.
+  function weigh(o, target, dt, rate = 6) {
+    o.w += (target - o.w) * (1 - Math.exp(-dt * rate));
+    if (o.w < 0.001 && target === 0) o.w = 0;
+    return o.w;
+  }
+  function applyKey(rig, name, w) {
+    const key = rig.keys[name];
+    if (!key || w <= 0) return;
+    for (const k in key) rig.j[k].quaternion.slerp(key[k], w);
+  }
 
   function update(t, dt = 0.016) {
+    now = t;
     for (const rig of rigs) {
-      const { j, rest, root } = rig, ph = rig.phase, tt = t + ph * 3.1;
-      // Small idle head drift on the inner group (main.js owns the head pivot itself).
-      j.skull.rotation.set(Math.sin(tt * 0.43) * 0.025, Math.sin(tt * 0.31 + 1) * 0.045, Math.sin(tt * 0.27) * 0.012);
-      // Blink every few seconds.
-      const cycle = (tt * 0.27) % 1;
-      j.eyes.scale.y = cycle > 0.965 ? 0.12 : 1;
+      const { j, rest, root, ov } = rig, tt = t + rig.phase * 3.1, talking = rig.mood === 'talking';
+      rig.yawRate = 0;
+      runSteps(rig, dt);
+      if (rig.engaged) attend(rig, dt);
 
-      // Walking moves the root from the first frame; the limbs join in once the blend is done.
-      const w = rig.walk;
-      if (w) {
-        const dx = w.x - root.position.x, dz = w.z - root.position.z, dist = Math.hypot(dx, dz), step = 0.95 * dt;
-        if (dist <= step) {
-          root.position.x = w.x; root.position.z = w.z;
-          setState(rig.id, w.then, { ...w.thenOpts, spot: { x: w.x, z: w.z, faceY: w.faceY ?? root.rotation.y } });
-          continue;
+      // ----- Where the root is -----
+      if (rig.seated) {
+        // On the chair, or on the way between it and the place beside it.
+        if (rig.seatDir) {
+          rig.seatK = clamp(rig.seatK + (rig.seatDir * dt) / (rig.seatDir > 0 ? 0.9 : 0.85), 0, 1);
+          if (rig.seatK === 1) { rig.seatDir = 0; rig.nav.at = null; }
+          else if (rig.seatK === 0) { rig.seatDir = 0; rig.seated = false; rig.nav.at = 'side:' + rig.id; }
         }
-        root.position.x += (dx / dist) * step; root.position.z += (dz / dist) * step;
-        root.rotation.y += wrapAngle(Math.atan2(dx, dz) - root.rotation.y) * (1 - Math.exp(-dt * 8));
-        w.phase += dt * 6.5;
+        const gap = rig.swivelTarget - rig.swivel;
+        rig.swivel = Math.abs(gap) < 0.004 ? rig.swivelTarget : rig.swivel + clamp(gap * 5, -2.4, 2.4) * dt;
+        const e = ease(rig.seatK);
+        root.position.x = lerp(rig.sideX, rig.seatX, e);
+        root.position.z = lerp(rig.sideZ, rig.seatZ, e);
+        root.rotation.y = rig.seatYaw + rig.swivel;
+        rig.chair.rotation.y = rig.desk.rotY + rig.swivel;
+      } else if (rig.turnTo !== null) {
+        const err = wrapAngle(rig.turnTo - root.rotation.y);
+        if (Math.abs(err) < 0.02) { root.rotation.y = rig.turnTo; rig.turnTo = null; }
+        else { rig.yawRate = clamp(err * 6, -3.2, 3.2); root.rotation.y += rig.yawRate * dt; }
       }
 
-      // Blending from the previous pose: every joint but the head group goes straight to its rest.
-      if (rig.blend < 1) {
-        rig.blend = Math.min(1, rig.blend + dt / rig.blendTime);
-        const e = rig.blend * rig.blend * (3 - 2 * rig.blend);
-        for (const k in j) {
-          if (k === 'head' || k === 'skull' || k === 'eyes') continue;
-          j[k].quaternion.slerpQuaternions(rig.from[k].q, rest[k].q, e);
-          j[k].position.lerpVectors(rig.from[k].p, rest[k].p, e);
-        }
-        if (!w) {
-          root.position.lerpVectors(rig.fromRoot.p, rig.toRoot.p, e);
-          root.quaternion.slerpQuaternions(rig.fromRoot.q, rig.toRoot.q, e);
-        }
-        continue;
-      }
-
+      // ----- Base pose plus the idle motion of the mode -----
+      for (const k of BODY) j[k].quaternion.copy(rest[k].q);
+      j.hips.position.copy(rest.hips.p);
       // Breathing: the chest swells a little, the shoulders ride with it.
       const breath = Math.sin(tt * 1.5);
       j.chest.scale.set(1 + breath * 0.008, 1 + breath * 0.006, 1 + breath * 0.02);
@@ -786,37 +1251,112 @@ export function buildCharacters(kit, L) {
       const twist = Math.abs(rig.look) > 0.002 ? rig.look : 0;
       j.spine.rotation.y = rest.spine.ry + twist * 0.42;
       j.chest.rotation.y = rest.chest.ry + twist * 0.58;
-      if (rig.ik && (twist || rig.ikLoose)) {
-        // Keep the typing hands on the keyboard while the shoulders turn.
-        for (const side in rig.ik) { rig.ik[side](); rest['elbow' + side].rx = j['elbow' + side].rotation.x; }
+
+      const stretching = rig.stretchT >= 0;
+      let stretch = 0;
+      if (stretching) {
+        rig.stretchT += dt;
+        stretch = smooth(rig.stretchT, 0, 1.1) * (1 - smooth(rig.stretchT, 3.3, 4.5));
+        if (rig.stretchT > 4.7) { rig.stretchT = -1; rig.state = rig.prevState; }
       }
-      rig.ikLoose = !!twist;
+      const upright = rig.mode !== 'walking' && !rig.mode.startsWith('typing');
+      let sip = 0;
 
       if (rig.mode === 'walking') {
-        const s = Math.sin(w.phase), c = Math.cos(w.phase);
-        j.legL.rotation.x = -s * 0.45; j.legR.rotation.x = s * 0.45;
-        j.kneeL.rotation.x = 0.06 + Math.max(0, c) * 0.65; j.kneeR.rotation.x = 0.06 + Math.max(0, -c) * 0.65;
-        j.footL.rotation.x = -Math.max(0, -s) * 0.25; j.footR.rotation.x = -Math.max(0, s) * 0.25;
-        j.shoulderL.rotation.x = s * 0.35;
-        if (!rig.props.mug?.visible) j.shoulderR.rotation.x = -s * 0.35;
-        j.hips.position.y = rest.hips.p.y - Math.abs(s) * 0.018;
-      } else if (rig.mode === 'standing') {
-        // Slow sway over the weight leg; the mug hand drifts.
-        const sway = Math.sin(tt * 0.5);
-        j.hips.position.x = rest.hips.p.x + sway * 0.006;
+        // Walk cycle. The phase advances with the distance covered, so the feet keep pace with
+        // the floor; turning on the spot takes small steps.
+        const turn = Math.abs(rig.yawRate);
+        rig.gait += (rig.speed * rig.cadence + turn * 1.1) * dt;
+        const want = Math.max(Math.min(1, rig.speed / (WALK * 0.92)), Math.min(0.3, turn * 0.2));
+        rig.stride += (want - rig.stride) * (1 - Math.exp(-dt * 10));
+        // The legs swing at a nearly steady rate (a softened triangle wave), so the foot on the
+        // floor moves back about as fast as the body moves forward.
+        const a = rig.stride, sn = Math.sin(rig.gait), c = Math.cos(rig.gait), s = 0.85 * (2 / PI) * Math.asin(sn) + 0.15 * sn;
+        j.legL.rotation.x = -s * 0.45 * a; j.legR.rotation.x = s * 0.45 * a;
+        j.kneeL.rotation.x = 0.06 + Math.max(0, c) * 0.65 * a; j.kneeR.rotation.x = 0.06 + Math.max(0, -c) * 0.65 * a;
+        j.footL.rotation.x = -Math.max(0, -s) * 0.25 * a; j.footR.rotation.x = -Math.max(0, s) * 0.25 * a;
+        j.shoulderL.rotation.x = s * 0.35 * a; j.shoulderR.rotation.x = -s * 0.35 * a;
+        j.hips.position.y = rest.hips.p.y - Math.abs(s) * 0.018 * a;
+        j.spine.rotation.z = c * 0.025 * a;
+      } else if (upright) {
+        // Slow sway over the weight leg, and small steps while turning on the spot.
+        j.hips.position.x = rest.hips.p.x + Math.sin(tt * 0.5) * 0.006;
         j.elbowR.rotation.x = rest.elbowR.rx + Math.sin(tt * 0.7) * 0.03;
         j.elbowL.rotation.x = rest.elbowL.rx + breath * 0.01;
+        const turn = Math.min(1, Math.abs(rig.yawRate) / 1.4);
+        rig.stride += (turn - rig.stride) * (1 - Math.exp(-dt * 8));
+        if (rig.stride > 0.01) {
+          rig.gait += dt * 9;
+          const s = Math.sin(rig.gait) * rig.stride, up = Math.max(0, s), down = Math.max(0, -s);
+          j.legL.rotation.x -= up * 0.3; j.kneeL.rotation.x += up * 0.55;
+          j.legR.rotation.x -= down * 0.3; j.kneeR.rotation.x += down * 0.55;
+        }
+        if (rig.mode === 'drinking') {
+          // Reach for the tap, the cup appears, turn to the room, then a sip every few seconds.
+          rig.drinkT += dt;
+          const d = rig.drinkT;
+          if (d > 0.6) rig.props.cup.visible = true;
+          if (d > 1.6 && d - dt <= 1.6 && rig.poseOpts.faceAfter !== undefined && !rig.engaged) rig.turnTo = rig.poseOpts.faceAfter;
+          const c = (d - 3.4) % 4.4;
+          if (d > 3.4 && !rig.mood && !rig.engaged) sip = smooth(c, 0, 0.55) * (1 - smooth(c, 1.3, 1.9));
+        } else if (t > rig.shiftAt && rig.blend >= 1 && !rig.steps.length && rig.base !== 'walking') {
+          // Shift the weight to the other leg.
+          enter(rig, rig.base, { ...rig.poseOpts, faceY: undefined, weight: rig.weight === 'L' ? 'R' : 'L' }, 1.0);
+        }
       } else {
-        // Typing: bursts of quick forearm taps, hands out of step with each other.
-        const burst = Math.sin(tt * 0.9) > -0.35 ? 1 : 0.1;
-        const tapL = Math.max(0, Math.sin(tt * 13.0)) * 0.035 * burst;
-        const tapR = Math.max(0, Math.sin(tt * 11.3 + 2)) * 0.035 * burst;
-        j.elbowL.rotation.x = rest.elbowL.rx - tapL;
-        if (rig.mode === 'typing') j.elbowR.rotation.x = rest.elbowR.rx - tapR;
-        j.handL.position.x = rest.handL.p.x + Math.sin(tt * 2.3) * 0.004;
+        // Seated. Keep the hands on the keyboard while the shoulders turn, and type in bursts of
+        // quick forearm taps, hands out of step with each other.
+        if (rig.ik && twist && ov.lap.w < 0.97) for (const side in rig.ik) rig.ik[side]();
+        const busy = rig.engaged || rig.mood || stretching || rig.steps.length > 0 || Math.abs(rig.swivel) > 0.05;
+        rig.typing += ((busy ? 0 : 1) - rig.typing) * (1 - Math.exp(-dt * 8));
+        const burst = (Math.sin(tt * 0.9) > -0.35 ? 1 : 0.1) * rig.typing;
+        j.elbowL.rotation.x -= Math.max(0, Math.sin(tt * 13.0)) * 0.035 * burst;
+        if (rig.mode === 'typing') j.elbowR.rotation.x -= Math.max(0, Math.sin(tt * 11.3 + 2)) * 0.035 * burst;
+        if (rig.mood === 'thinking') j.spine.rotation.z += Math.sin(tt * 0.8) * 0.03;
+      }
+      if (upright && rig.mood === 'thinking') j.hips.position.x += Math.sin(tt * 0.9) * 0.014;
+
+      // ----- Key poses on top -----
+      const cup = rig.props.cup.visible, drinking = rig.mode === 'drinking';
+      applyKey(rig, 'lap', weigh(ov.lap, rig.seated ? Math.max(smooth(Math.abs(rig.swivel), 0.06, 0.4), rig.seatK < 1 ? 1 : 0) : 0, dt, 9));
+      const sw = weigh(ov.stretch, stretch, dt, 10);
+      if (sw > 0) { applyKey(rig, 'stretch', sw); j.spine.rotation.z += Math.sin(rig.stretchT * 2.1) * 0.09 * sw; }
+      applyKey(rig, 'fill', weigh(ov.fill, drinking && rig.drinkT < 1.5 ? 1 : 0, dt, 7));
+      applyKey(rig, 'hold', weigh(ov.hold, drinking && rig.drinkT >= 1.5 ? 1 : 0, dt, 7));
+      applyKey(rig, 'sip', weigh(ov.sip, sip, dt, 12));
+      // Talking hands: each hand comes up and goes down on its own slow rhythm, with a quicker beat.
+      const gl = weigh(ov.gestL, talking ? smooth(Math.sin(tt * 1.15 + 2.4), cup ? -0.7 : 0, cup ? -0.45 : 0.25) : 0, dt, 7);
+      const gr = weigh(ov.gestR, talking && !cup ? smooth(Math.sin(tt * 0.85 + 0.3), -0.2, 0.05) : 0, dt, 7);
+      if (gl > 0) { applyKey(rig, 'gestL', gl); j.elbowL.rotation.x += Math.sin(tt * 6.3) * 0.16 * gl; j.shoulderL.rotation.z += Math.sin(tt * 3.1) * 0.1 * gl; }
+      if (gr > 0) { applyKey(rig, 'gestR', gr); j.elbowR.rotation.x += Math.sin(tt * 5.7 + 1) * 0.16 * gr; j.shoulderR.rotation.z -= Math.sin(tt * 2.7 + 2) * 0.1 * gr; }
+      applyKey(rig, 'chin', weigh(ov.chin, rig.mood === 'thinking' ? 1 : 0, dt, 6));
+
+      // ----- Head, eyes and mouth -----
+      // Small idle drift on the inner group (main.js owns the head pivot itself), plus what the mood adds.
+      const k5 = 1 - Math.exp(-dt * 5), think = rig.mood === 'thinking' ? 1 : 0;
+      rig.skx += ((think * -0.12 - sw * 0.3 - ov.sip.w * 0.2) - rig.skx) * k5;
+      rig.sky += (think * 0.26 - rig.sky) * k5;
+      let nod = 0;
+      if (rig.mood === 'listening') { const u = (tt * 0.33) % 1; if (u < 0.26) nod = 0.085 * Math.sin((u / 0.13) * PI) ** 2; }
+      else if (talking) nod = Math.sin(tt * 6.3) * 0.022 + Math.sin(tt * 2.2) * 0.03;
+      j.skull.rotation.set(Math.sin(tt * 0.43) * 0.025 + rig.skx + nod, Math.sin(tt * 0.31 + 1) * 0.045 + rig.sky, Math.sin(tt * 0.27) * 0.012 + think * 0.05);
+      // Blink every few seconds.
+      j.eyes.scale.y = (tt * 0.27) % 1 > 0.965 ? 0.12 : 1;
+      // Mouth: syllables while talking, a yawn at the top of a stretch.
+      const open = talking ? (0.25 + 0.75 * Math.abs(Math.sin(tt * 9.3))) * (0.55 + 0.45 * Math.sin(tt * 2.9 + 1)) * (Math.sin(tt * 1.3) > -0.85 ? 1 : 0.1) : sw > 0.75 ? 1 : 0;
+      rig.mouth += (open - rig.mouth) * (1 - Math.exp(-dt * 22));
+      j.mouth.visible = rig.mouth > 0.04;
+      j.mouth.scale.y = Math.max(0.05, rig.mouth);
+
+      // ----- Blend from the previous pose -----
+      if (rig.blend < 1) {
+        rig.blend = Math.min(1, rig.blend + dt / rig.blendTime);
+        const e = ease(rig.blend);
+        for (const k of BODY) j[k].quaternion.slerpQuaternions(rig.from[k].q, qt.copy(j[k].quaternion), e);
+        j.hips.position.lerpVectors(rig.from.hips.p, va.copy(j.hips.position), e);
       }
     }
   }
 
-  return { group: all, people, update, setState };
+  return { group: all, people, update, setState, info, engage, release, setMood, halt };
 }
