@@ -582,7 +582,13 @@ build().then(async () => {
   if (people.length) {
     try {
       const [{ initChat }, { createBrain }, { createVoice }] = await Promise.all([import('./chat.js'), import('./brain/index.js'), import('./voice.js')]);
-      const brain = createBrain(), voice = createVoice();
+      let brain = createBrain(), voice = createVoice();
+      // As a page inside Claude: Claude answers and speaks, with these as the fallback.
+      if (window.claude && typeof window.claude.use === 'function') {
+        const [{ createClaudeBrain }, { createClaudeVoice }] = await Promise.all([import('./claude/brain.js'), import('./claude/voice.js')]);
+        brain = createClaudeBrain(brain);
+        voice = createClaudeVoice(voice);
+      }
       chat = initChat({
         people, camera, canvas, select, director, brain, voice,
         onSelect: fn => { selectListeners.add(fn); return () => selectListeners.delete(fn); },

@@ -237,7 +237,8 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     let source = 'scripted replies';
     try {
       const st = brain.status();
-      if (st.engine === 'local' && st.state === 'ready') {
+      if (st.engine === 'claude') source = 'Claude';
+      else if (st.engine === 'local' && st.state === 'ready') {
         const m = brain.models().find(x => x.id === st.modelId);
         source = (m ? m.label.toLowerCase() : 'downloaded') + ' brain';
       } else if (st.state === 'downloading' || st.state === 'loading') source = 'brain getting ready';
@@ -586,17 +587,18 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
       el.meter.setAttribute('aria-valuenow', String(percent));
       el.meter.firstElementChild.style.transform = `scaleX(${st.progress})`;
     }
-    el.about.hidden = ready || busy;
-    el.models.hidden = ready || busy;
-    el.wifi.hidden = ready || busy;
+    const claude = st.engine === 'claude' || brain.models().length === 0;   // nothing to download here
+    el.about.hidden = ready || busy || claude;
+    el.models.hidden = ready || busy || claude;
+    el.wifi.hidden = ready || busy || claude;
     el.stop.hidden = !busy;
     // Whenever anything is kept on the device (a brain, half a download, or just the choice of one)
     // there is a button to delete it, also after Stop or a failed download.
-    el.remove.hidden = !(ready || st.stored || st.modelId);
+    el.remove.hidden = claude || !(ready || st.stored || st.modelId);
     const removeLabel = ready ? 'Remove the brain from this device' : 'Delete what was downloaded';
     if (el.remove.textContent !== removeLabel) el.remove.textContent = removeLabel;
     const blocked = canRun && !canRun.ok;
-    el.why.hidden = ready || busy || !blocked || !canRun.reason || canRun.reason === st.detail;
+    el.why.hidden = claude || ready || busy || !blocked || !canRun.reason || canRun.reason === st.detail;
     if (blocked) el.why.textContent = canRun.reason;
     for (const button of el.models.querySelectorAll('button')) {
       button.disabled = !canRun || !canRun.ok;
@@ -681,6 +683,7 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
       `Speech to text errors: ${v.lastError || 'none'}; ${v.startError || 'no start error'}${v.micProblem ? '; blocked' : ''}${v.listenError ? '; ' + v.listenError : ''}`,
       `Speaking: ${v.canSpeak ? 'offered' : 'not offered'}; voices ${v.voices || 0}; ${v.muted ? 'muted' : 'on'}`,
       `Graphics for a brain (WebGPU): ${navigator.gpu ? 'yes' : 'no'}`,
+      `Inside Claude: ${window.claude ? 'yes' : 'no'}; Claude voice ${v.claudeVoice ? 'yes' : 'no'}; Claude listening ${v.claudeDictation ? 'yes' : 'no'}`,
       `Brain: ${st.engine}, ${st.state}${st.modelId ? ', ' + st.modelId : ''}`,
     ];
     node.textContent = lines.join('\n');

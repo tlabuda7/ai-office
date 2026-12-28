@@ -6,7 +6,11 @@
 let framed = true;
 try { framed = window.top !== window.self; } catch (err) { /* no access to the top window: framed */ }
 
-if (framed) {
+// Inside Claude the page is always shown in Claude's own frame, and Claude is what answers and
+// speaks there (see src/claude/), so that frame is expected.
+const insideClaude = !!(window.claude && typeof window.claude.use === 'function');
+
+if (framed && !insideClaude) {
   const fail = document.getElementById('fail');
   if (fail) { fail.textContent = 'Open this page in its own tab to use it.'; fail.style.display = 'flex'; }
   for (const id of ['settings-btn', 'overlay']) { const el = document.getElementById(id); if (el) el.hidden = true; }
