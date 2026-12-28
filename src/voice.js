@@ -287,8 +287,11 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
   // system in a play-only state in which the microphone hears silence, so say so when listening
   // starts and hand it back afterwards. Does nothing anywhere else.
   const audioSession = isIOS ? w.navigator?.audioSession : null;
-  function setAudio(type) {
-    try { if (audioSession && audioSession.type !== type) audioSession.type = type; } catch { /* ignore */ }
+  // Measured on the owner's iPhone: once the page has spoken in any other mode, the microphone gives
+  // silence until a reload, and switching the mode afterwards is too late. So the page asks for
+  // 'play-and-record' at the first tap, before anything is spoken, and never leaves it.
+  function setAudio() {
+    try { if (audioSession && audioSession.type !== 'play-and-record') audioSession.type = 'play-and-record'; } catch { /* ignore */ }
   }
 
   function speak(personId, text, { onStart, onEnd, onWord } = {}) {
@@ -391,6 +394,8 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
     if (current === item) current = null;
     if (--item.job.left <= 0) item.job.end();
     pump();
+    // On iPhone the voice can keep hold of the sound system after its last word: tell it to let go.
+    if (isIOS && !current && queue.length === 0) { try { synth.cancel(); } catch { /* ignore */ } }
   }
 
   function stop() {
@@ -412,6 +417,7 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
 
   let unlocked = false;
   function unlock() {
+    setAudio();
     blocked = false; speakError = '';
     if (!synth) return;
     // Never touch the speech engine while the microphone is on or its last words are still awaited
