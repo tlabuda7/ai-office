@@ -448,11 +448,13 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
     function begin() {
       if (closed || !held) return;
       const r = rec = new Rec();
+      dbg.starts++;
       r.lang = lang; r.interimResults = true; r.maxAlternatives = 1;
       // Chrome on Android repeats itself in continuous mode, so take one phrase at a time there.
       try { r.continuous = !isAndroid; } catch { /* ignore */ }
       r.onresult = e => {
         if (r !== rec || closed) return;
+        dbg.results++;
         let f = '', i = '';
         const list = e.results || [];
         for (let k = 0; k < list.length; k++) {            // rebuild from all results: safe when events come out of order
@@ -468,6 +470,7 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
       r.onerror = e => {
         if (r !== rec || closed) return;
         const code = e?.error || '';
+        dbg.lastError = String(code).slice(0, 40);
         if (code === 'not-allowed' || code === 'service-not-allowed') {
           fatal = true;
           // A refusal that comes at once is usually not the owner saying no: the browser wanted a
@@ -552,6 +555,8 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
   }
 
   // ---------------------------------------------------------------- public
+  // Counters for the settings sheet's "For fixing problems" lines: there is no console on a phone.
+  const dbg = { starts: 0, results: 0, lastError: '' };
   const speakReason = () => (!synth ? 'This browser cannot speak out loud. Replies are shown as text.' : speakError);
   const listenReason = () => (!Rec ? 'This browser cannot turn speech into text. You can type instead.' : micProblem || listenError);
 
@@ -565,6 +570,11 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
     get reason() { return listenReason() || speakReason(); },
     get speakReason() { return speakReason(); },
     get listenReason() { return listenReason(); },
+    get debug() {
+      let voices = 0;
+      try { voices = synth ? synth.getVoices().length : 0; } catch { /* ignore */ }
+      return { hasRecognition: !!Rec, starts: dbg.starts, results: dbg.results, lastError: dbg.lastError, micProblem: micProblem || '', voices, canSpeak: !!synth, muted };
+    },
     privacyNote: 'Your browser turns your speech into text. To do that it may send the sound to its maker, such as Apple or Google.',
     unlock, speak, stop, listen, setMuted, describe,
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },

@@ -644,7 +644,29 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     } catch (err) { return false; }
   }
 
+  // Plain facts about this browser, for reporting problems from a phone. Text only.
+  function renderDiag() {
+    const node = document.getElementById('diag');
+    if (!node) return;
+    const ua = navigator.userAgent || '';
+    const browser = /CriOS/.test(ua) ? 'Chrome on iPhone' : /FxiOS/.test(ua) ? 'Firefox on iPhone' : /EdgiOS/.test(ua) ? 'Edge on iPhone'
+      : /iPhone|iPad/.test(ua) ? 'Safari on iPhone' : /Android/.test(ua) ? 'Android' : 'Computer';
+    const os = (ua.match(/OS (\d+[_.]\d+)/) || ua.match(/Android (\d+)/) || [])[1] || '?';
+    const v = voice && voice.debug ? voice.debug : {};
+    const st = brain.status();
+    const lines = [
+      `Browser: ${browser}, system ${String(os).replace('_', '.')}`,
+      `Speech to text: ${v.hasRecognition ? 'offered' : 'not offered'}; tries ${v.starts || 0}; heard ${v.results || 0}; last error ${v.lastError || 'none'}${v.micProblem ? '; blocked' : ''}`,
+      `Speaking: ${v.canSpeak ? 'offered' : 'not offered'}; voices ${v.voices || 0}; ${v.muted ? 'muted' : 'on'}`,
+      `Graphics for a brain (WebGPU): ${navigator.gpu ? 'yes' : 'no'}`,
+      `Brain: ${st.engine}, ${st.state}${st.modelId ? ', ' + st.modelId : ''}`,
+    ];
+    node.textContent = lines.join('\n');
+    node.style.whiteSpace = 'pre-line';
+  }
+
   function openSheet() {
+    renderDiag();
     if (sheetOpen) return;
     sheetOpen = true;
     lastFocus = document.activeElement;
