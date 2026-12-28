@@ -110,17 +110,23 @@ function clampGoal() {
   goal.az = THREE.MathUtils.clamp(goal.az, LIMIT.azMin, LIMIT.azMax);
   goal.el = THREE.MathUtils.clamp(goal.el, LIMIT.elMin, LIMIT.elMax);
   goal.zoom = THREE.MathUtils.clamp(goal.zoom, LIMIT.zoomMin, LIMIT.zoomMax);
-  // Keep the looked-at point inside the diorama. The allowed box grows from nothing at full zoom-out
-  // (so the whole block stays centred) to the full bounds once zoomed in, and the pan is trimmed to
-  // it, so the view never lurches as the zoom changes.
+  // Zooming in homes on the middle of the office: the point the camera looks at slides from the
+  // whole-block home to the office centre over the first part of the zoom.
+  const t = devTarget ? 0 : THREE.MathUtils.smoothstep((1 - goal.zoom) / 0.4, 0, 1);
+  focus.copy(HOME.target).lerp(OFFICE_CENTRE, t);
+  // A two-finger pan moves away from that point, within a box that opens up as the zoom goes in,
+  // so the whole block stays centred when zoomed out.
   const allow = devTarget ? 1 : THREE.MathUtils.clamp((LIMIT.zoomMax - goal.zoom) / 0.3, 0, 1);
-  panBox.min.copy(HOME.target).lerp(BOUNDS.min, allow).min(HOME.target);
-  panBox.max.copy(HOME.target).lerp(BOUNDS.max, allow).max(HOME.target);
-  goal.target.copy(HOME.target).add(pan);
+  panBox.min.copy(focus).lerp(BOUNDS.min, allow).min(focus);
+  panBox.max.copy(focus).lerp(BOUNDS.max, allow).max(focus);
+  goal.target.copy(focus).add(pan);
   panBox.clampPoint(goal.target, goal.target);
-  pan.copy(goal.target).sub(HOME.target);
+  pan.copy(goal.target).sub(focus);
 }
 const panBox = new THREE.Box3();
+const focus = new THREE.Vector3();
+// Middle of the upstairs room, a little above desk height.
+const OFFICE_CENTRE = new THREE.Vector3(0, L.office.floorY + 0.9, (L.building.zMin + L.building.zMax) / 2);
 
 function placeCamera(dt) {
   const k = 1 - Math.exp(-dt * 12);
@@ -159,16 +165,9 @@ function panBy(dx, dy) {
   pan.addScaledVector(camRight, -dx * k).addScaledVector(camUp, dy * k);
 }
 
-// Zoom by a factor while keeping what is under the screen point (x, y) under it, so a pinch
-// zooms into the spot between the fingers rather than the middle of the block.
-function zoomAbout(factor, x, y) {
-  const before = goal.zoom;
-  goal.zoom = THREE.MathUtils.clamp(before * factor, LIMIT.zoomMin, LIMIT.zoomMax);
-  const r = canvas.getBoundingClientRect();
-  const shift = (1 - goal.zoom / before) * worldPerPx(before);
-  camRight.setFromMatrixColumn(camera.matrixWorld, 0);
-  camUp.setFromMatrixColumn(camera.matrixWorld, 1);
-  pan.addScaledVector(camRight, (x - r.left - r.width / 2) * shift).addScaledVector(camUp, -(y - r.top - r.height / 2) * shift);
+// Zoom by a factor. The zoom always homes on the office centre (see clampGoal), not on the fingers.
+function zoomBy(factor) {
+  goal.zoom = THREE.MathUtils.clamp(goal.zoom * factor, LIMIT.zoomMin, LIMIT.zoomMax);
 }
 
 canvas.addEventListener('pointerdown', e => {
@@ -188,7 +187,7 @@ canvas.addEventListener('pointermove', e => {
     goal.el += dy * 0.005;
   } else if (pointers.size === 2 && pinch) {
     const now = pinchState();
-    if (now.dist > 0 && pinch.dist > 0) zoomAbout(pinch.dist / now.dist, now.mx, now.my);
+    if (now.dist > 0 && pinch.dist > 0) zoomBy(pinch.dist / now.dist);
     panBy(now.mx - pinch.mx, now.my - pinch.my);
     pinch = now;
   }
@@ -210,7 +209,7 @@ canvas.addEventListener('pointercancel', release);
 
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
-  zoomAbout(Math.exp(e.deltaY * 0.0012), e.clientX, e.clientY);
+  zoomBy(Math.exp(e.deltaY * 0.0012));
   clampGoal();
 }, { passive: false });
 
