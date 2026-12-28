@@ -417,6 +417,10 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
   function deadSession() { return { stop: () => Promise.resolve(''), cancel() {} }; }
 
   function listen({ onPartial, onError, lang = 'en-US' } = {}) {
+    // If a reply is being spoken, it is cut off here. On iPhone the microphone then hears nothing
+    // if it starts in the same instant, so give the speech a moment to let go of the sound first.
+    let wasSpeaking = false;
+    try { wasSpeaking = !!current || queue.length > 0 || !!(synth && synth.speaking); } catch { /* ignore */ }
     stop();                                                // never talk and listen at the same time
     if (session) session.cancel();
     if (!Rec || micProblem) return deadSession();
@@ -470,7 +474,7 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
       r.onerror = e => {
         if (r !== rec || closed) return;
         const code = e?.error || '';
-        dbg.lastError = String(code).slice(0, 40);
+        dbg.lastError = String(code).slice(0, 40) + (e && e.message ? ' ' + String(e.message).slice(0, 60) : '');
         if (code === 'not-allowed' || code === 'service-not-allowed') {
           fatal = true;
           // A refusal that comes at once is usually not the owner saying no: the browser wanted a
@@ -499,7 +503,10 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
         // 'no-speech' and 'aborted' are normal: silence, or we stopped it ourselves.
         if (micProblem) changed();
       };
+      r.onaudiostart = () => { dbg.audio++; };
+      r.onspeechstart = () => { dbg.speech++; };
       r.onend = () => {
+        dbg.ends++; dbg.lastMs = Date.now() - startedAt;
         if (r !== rec) return;
         live = false; rec = null;
         done = join(join(done, cur), interim); cur = ''; interim = '';   // keep what was heard, final or not
@@ -520,7 +527,8 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
         if (failed) safe(onError, micProblem || listenError);
       };
       try { r.start(); live = true; startedAt = Date.now(); }
-      catch {
+      catch (err) {
+        dbg.startError = String((err && err.name) || '') + ' ' + String((err && err.message) || '').slice(0, 80);
         rec = null; fatal = true;
         listenError = 'The microphone could not start. You can type instead.';
         close(); safe(onError, listenError);
@@ -543,7 +551,8 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
       _hide() { close(); },
     };
     session = api;
-    begin();
+    if (wasSpeaking) { dbg.waited++; restartTimer = setTimeout(begin, 350); }
+    else begin();
     return closed ? deadSession() : api;
   }
 
@@ -556,7 +565,7 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
 
   // ---------------------------------------------------------------- public
   // Counters for the settings sheet's "For fixing problems" lines: there is no console on a phone.
-  const dbg = { starts: 0, results: 0, lastError: '' };
+  const dbg = { starts: 0, results: 0, lastError: '', ends: 0, audio: 0, speech: 0, lastMs: 0, startError: '', waited: 0 };
   const speakReason = () => (!synth ? 'This browser cannot speak out loud. Replies are shown as text.' : speakError);
   const listenReason = () => (!Rec ? 'This browser cannot turn speech into text. You can type instead.' : micProblem || listenError);
 
@@ -573,7 +582,7 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
     get debug() {
       let voices = 0;
       try { voices = synth ? synth.getVoices().length : 0; } catch { /* ignore */ }
-      return { hasRecognition: !!Rec, starts: dbg.starts, results: dbg.results, lastError: dbg.lastError, micProblem: micProblem || '', voices, canSpeak: !!synth, muted };
+      return Object.assign({ hasRecognition: !!Rec, micProblem: micProblem || '', listenError: listenError || '', voices, canSpeak: !!synth, muted }, dbg);
     },
     privacyNote: 'Your browser turns your speech into text. To do that it may send the sound to its maker, such as Apple or Google.',
     unlock, speak, stop, listen, setMuted, describe,

@@ -656,7 +656,8 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     const st = brain.status();
     const lines = [
       `Browser: ${browser}, system ${String(os).replace('_', '.')}`,
-      `Speech to text: ${v.hasRecognition ? 'offered' : 'not offered'}; tries ${v.starts || 0}; heard ${v.results || 0}; last error ${v.lastError || 'none'}${v.micProblem ? '; blocked' : ''}`,
+      `Speech to text: ${v.hasRecognition ? 'offered' : 'not offered'}; tries ${v.starts || 0}; ended ${v.ends || 0}; sound ${v.audio || 0}; voice ${v.speech || 0}; heard ${v.results || 0}; last ${v.lastMs || 0} ms; waited ${v.waited || 0}`,
+      `Speech to text errors: ${v.lastError || 'none'}; ${v.startError || 'no start error'}${v.micProblem ? '; blocked' : ''}${v.listenError ? '; ' + v.listenError : ''}`,
       `Speaking: ${v.canSpeak ? 'offered' : 'not offered'}; voices ${v.voices || 0}; ${v.muted ? 'muted' : 'on'}`,
       `Graphics for a brain (WebGPU): ${navigator.gpu ? 'yes' : 'no'}`,
       `Brain: ${st.engine}, ${st.state}${st.modelId ? ', ' + st.modelId : ''}`,
