@@ -437,7 +437,8 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     const id = activeId;
     interrupt();
     hideBubble(id);
-    voice.unlock();
+    // No voice.unlock() here: on iPhone the speech engine must not be touched in the same touch
+    // that starts the microphone. Speech was already unlocked by the tap that opened this person.
     el.line.textContent = '';
     let mine = null, failed = false;
     mine = session = voice.listen({
@@ -542,6 +543,8 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
   listen(el.input, 'keydown', e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); sendTyped(); } });
 
   // iOS only lets a page speak after a touch has ended on it, so every tap anywhere counts.
+  // voice.unlock() leaves the speech engine alone while the microphone is on or its last words are
+  // still on their way, so the release of the talk button is safe here.
   const unlock = () => voice.unlock();
   listen(document, 'touchend', unlock, { capture: true, passive: true });
   listen(document, 'click', unlock, { capture: true, passive: true });

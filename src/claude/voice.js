@@ -5,8 +5,8 @@
 //
 //   createClaudeVoice(base) -> voice        base is createVoice()
 //
-// Where dictation is not offered, canListen is false and the chat screen opens the text field;
-// the phone keyboard's own microphone key then does the listening.
+// Where Claude's dictation is not offered, the browser's own speech-to-text (../voice.js) listens,
+// which needs the page's "speech" capability; if that is refused too, the text field opens.
 
 const VOICES = {
   wout: { voice: 'rounded', rate: 0.95 },
@@ -84,9 +84,11 @@ export function createClaudeVoice(base) {
   function dead() { return { stop: () => Promise.resolve(''), cancel() {} }; }
 
   function listen({ onPartial, onError } = {}) {
+    // Where Claude does not offer listening (phones today), the browser's own speech-to-text is used.
+    if (!dictation) { if (tts) { try { Promise.resolve(tts.stop()).catch(() => {}); } catch (err) { /* nothing was playing */ } } return base.listen({ onPartial, onError }); }
     stop();
     if (cur) cur.close();
-    if (!dictation || refused) return dead();
+    if (refused) return dead();
     micError = '';
     let last = '';
     const me = cur = {
@@ -117,12 +119,12 @@ export function createClaudeVoice(base) {
     };
   }
 
-  const listenReason = () => (dictation ? micError : 'To speak, tap the microphone on your keyboard.');
+  const listenReason = () => (dictation ? micError : base.listenReason);
 
   return {
     get canSpeak() { return !!tts || base.canSpeak; },
-    get canListen() { return !!dictation && !refused; },
-    get retryListen() { return false; },
+    get canListen() { return dictation ? !refused : base.canListen; },
+    get retryListen() { return dictation ? false : base.retryListen; },
     get muted() { return base.muted; },
     get usesOnlineVoice() { return false; },
     get speaking() { return speaking > 0 || base.speaking; },
@@ -130,7 +132,7 @@ export function createClaudeVoice(base) {
     get speakReason() { return tts ? '' : base.speakReason; },
     get listenReason() { return listenReason(); },
     get debug() { return Object.assign({}, base.debug, { claudeVoice: !!tts, claudeDictation: !!dictation }); },
-    privacyNote: 'Here, Claude speaks the replies. Where the microphone button is offered, Claude also turns your speech into text.',
+    get privacyNote() { return tts || dictation ? 'Here, Claude speaks the replies where it can. Otherwise your browser speaks and listens.' : base.privacyNote; },
     unlock() { if (!tts) base.unlock(); },
     speak, stop, listen,
     setMuted(value) { if (value) stop(); base.setMuted(value); changed(); },

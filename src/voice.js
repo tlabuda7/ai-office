@@ -25,8 +25,7 @@
 //
 // LISTENING (SpeechRecognition / webkitSpeechRecognition)
 //   voice.canListen                false means: type instead. Becomes false when the microphone is refused
-//                                  (a refusal that comes at once, before anything was ever heard, is
-//                                  forgiven one time: see retryListen).
+//                                  (a refusal that comes at once is forgiven one time: see retryListen).
 //   voice.retryListen              true after such a forgiven refusal, until the next listen(). The UI
 //                                  should then call listen() once more from the pointerup or click of the
 //                                  same press: on touch screens pointerdown does not count as a user
@@ -60,11 +59,22 @@
 //     The page cannot detect that; the settings sheet should say "No sound? Check the silent switch."
 //   - Chrome on Android listens one phrase at a time (continuous mode repeats itself there), so during a
 //     long hold it beeps and can drop a few words at each restart.
+//   - iPhone and iPad (every browser there is WebKit): reported by the owner, the first recording worked
+//     and every later one, after a reply had been spoken, came back empty. Nothing here could be tried
+//     on a device, so listening is as careful as it can be there (search for isIOS):
+//       one phrase per recogniser, started again while the button is held;
+//       no recogniser starts before the one before it has really ended (REC_END_WAIT_MS at most);
+//       speech is only cancelled when something is really speaking, and the microphone then waits
+//       SPEECH_CUT_SETTLE_MS (SPEECH_END_SETTLE_MS after speech that ended by itself);
+//       navigator.audioSession, where it exists, is set to 'play-and-record' while listening and back
+//       to 'auto' afterwards, because speaking can leave the sound system in a play-only state;
+//       words that were heard are never replaced by a later empty result.
 
 const MUTE_KEY = 'ai-office.voice.muted';
 const OLD_MUTE_KEY = 'aiOffice.voice.muted';   // the name used before; read once, then removed
 const MIC_SETTLE_MS = 350;                     // quiet time between microphone off and the first spoken word
 const QUICK_REFUSAL_MS = 1000;                 // a refusal faster than this was not the owner pressing "Don't allow"
+const REC_END_WAIT_MS = 1000;                  // longest wait for the previous recogniser to say it has ended
 
 // Who sounds like what. locales are scores for where the voice is from; likes breaks ties between
 // equally good voices by name; pitch and rate are small nudges, and spread is a stronger pitch nudge
@@ -209,7 +219,13 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
   const w = typeof window !== 'undefined' ? window : {};
   const synth = w.speechSynthesis && typeof w.SpeechSynthesisUtterance === 'function' ? w.speechSynthesis : null;
   const Rec = w.SpeechRecognition || w.webkitSpeechRecognition || null;
-  const isAndroid = /Android/i.test(w.navigator?.userAgent || '');
+  const ua = w.navigator?.userAgent || '';
+  const isAndroid = /Android/i.test(ua);
+  // iPhone, iPad, iPod: every browser there is WebKit. An iPad can say it is a Mac, but a Mac has no touch.
+  const isIOS = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && (w.navigator?.maxTouchPoints || 0) > 1);
+  const SPEECH_CUT_SETTLE_MS = isIOS ? 500 : 350;   // microphone waits this long after speech was cut off
+  const SPEECH_END_SETTLE_MS = isIOS ? 300 : 0;     // and this long after speech that ended by itself
+  const REC_GAP_MS = isIOS ? 300 : 120;             // quiet time between one recogniser ending and the next starting
   const listeners = new Set();
   const changed = () => { for (const fn of listeners) safe(fn); };
 
@@ -253,13 +269,26 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
   let speakError = '';
   let lastCancel = 0, pumpTimer = 0;
   let micOffAt = 0;          // when the microphone last went off (see MIC_SETTLE_MS)
+  let speechFreeAt = 0;      // the microphone should not start before this (speech has to let go of the sound)
+  let busyRec = null;        // a recogniser that was started and has not fired its end event yet
+  let busyUntil = 0;         // set once that recogniser was told to stop: stop waiting for its end after this
+  let recEndedAt = 0;        // when a recogniser last really ended
   const keep = new Set();    // utterances must stay referenced or Chrome drops their events
 
   function cancelSynth() {
     if (!synth) return;
     try { synth.cancel(); } catch { /* ignore */ }
     lastCancel = Date.now();
+    speechFreeAt = Math.max(speechFreeAt, lastCancel + SPEECH_CUT_SETTLE_MS);
     keep.clear();
+  }
+
+  // iOS (Safari 16.4 and later) lets a page say what it uses sound for. Speaking can leave the sound
+  // system in a play-only state in which the microphone hears silence, so say so when listening
+  // starts and hand it back afterwards. Does nothing anywhere else.
+  const audioSession = isIOS ? w.navigator?.audioSession : null;
+  function setAudio(type) {
+    try { if (audioSession && audioSession.type !== type) audioSession.type = type; } catch { /* ignore */ }
   }
 
   function speak(personId, text, { onStart, onEnd, onWord } = {}) {
@@ -278,7 +307,9 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
     if (current || !queue.length || pumpTimer) return;
     // Speaking straight after cancel() gets swallowed, and straight after the microphone it can be quiet.
     const audible = synth && !muted && !blocked;
-    const wait = Math.max(lastCancel + 90, audible ? micOffAt + MIC_SETTLE_MS : 0) - Date.now();
+    let wait = Math.max(lastCancel + 90, audible ? micOffAt + MIC_SETTLE_MS : 0) - Date.now();
+    // A recogniser that was told to stop but has not ended yet still holds the sound: let it finish.
+    if (audible && busyRec && busyUntil && Date.now() < busyUntil) wait = Math.max(wait, 100);
     if (wait > 0) { pumpTimer = setTimeout(() => { pumpTimer = 0; pump(); }, wait); return; }
     const item = current = queue.shift();
     const pick = voices()[item.person];
@@ -297,7 +328,11 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
       clearInterval(item.tick); item.tick = 0;            // real word events: the timer is not needed
       word(item, wordAt(item.text, e.charIndex));
     };
-    u.onend = () => { keep.delete(u); if (current === item) finish(item); };
+    u.onend = () => {
+      keep.delete(u);
+      speechFreeAt = Math.max(speechFreeAt, Date.now() + SPEECH_END_SETTLE_MS);
+      if (current === item) finish(item);
+    };
     u.onerror = e => {
       keep.delete(u);
       if (current !== item) return;
@@ -309,6 +344,8 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
       if (item.begun) finish(item); else silent(item, seconds);   // keep the timeline going without sound
     };
     keep.add(u);
+    item.audible = true;
+    if (!session) setAudio('auto');
     try {
       if (synth.paused) synth.resume();                   // can be stuck paused after the tab was in the background
       synth.speak(u);
@@ -363,7 +400,13 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
     if (item) { clearTimeout(item.guard); clearInterval(item.tick); jobs.add(item.job); }
     for (const q of queue) jobs.add(q.job);
     queue.length = 0;
-    if (synth && (item || synth.speaking || synth.pending)) cancelSynth();
+    // Cancel only when there is something to cancel: on iPhone a cancel() in the same touch that
+    // starts the microphone is one of the things that can leave it deaf. A piece that ran without
+    // sound was never given to the browser. On iOS a piece whose end event went missing (it happens)
+    // is not cancelled either, once the browser says it is no longer speaking.
+    let busy = false;
+    try { busy = !!synth && (synth.speaking || synth.pending); } catch { busy = !!synth; }
+    if (synth && (busy || (item && item.audible && !(isIOS && item.begun)))) cancelSynth();
     for (const job of jobs) job.end();
   }
 
@@ -371,6 +414,9 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
   function unlock() {
     blocked = false; speakError = '';
     if (!synth) return;
+    // Never touch the speech engine while the microphone is on or its last words are still awaited
+    // (the release of the talk button is a touch too).
+    if (session || (busyRec && Date.now() < busyUntil)) return;   // (a recogniser that never says it ended does not block this for ever)
     try {
       if (synth.paused) synth.resume();
       if (!unlocked && !current && !synth.speaking) {      // an empty utterance inside the touch is enough for iOS
@@ -410,7 +456,6 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
   let session = null;        // at most one microphone session at a time
   let micProblem = '';       // set when the microphone is refused or missing: canListen turns false
   let listenError = '';      // a softer problem with the last attempt
-  let everHeard = false;     // the microphone has worked at least once on this visit
   let quickRefusals = 0;     // refusals that came at once, with nothing ever heard
   let retryListen = false;   // the last listen() was refused that way: worth one more try from a real gesture
 
@@ -419,8 +464,8 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
   function listen({ onPartial, onError, lang = 'en-US' } = {}) {
     // If a reply is being spoken, it is cut off here. On iPhone the microphone then hears nothing
     // if it starts in the same instant, so give the speech a moment to let go of the sound first.
-    let wasSpeaking = false;
-    try { wasSpeaking = !!current || queue.length > 0 || !!(synth && synth.speaking); } catch { /* ignore */ }
+    // The wait goes by the clock (speechFreeAt), so it also holds when the caller stopped the speech
+    // itself just before calling listen().
     stop();                                                // never talk and listen at the same time
     if (session) session.cancel();
     if (!Rec || micProblem) return deadSession();
@@ -431,31 +476,48 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
     let cur = '';            // final words from the live recogniser
     let interim = '';        // its not yet final words
     let rec = null, live = false, held = true, closed = false, fatal = false, cancelled = false;
-    let restarts = 0, quick = 0, startedAt = 0, stopTimer = 0, restartTimer = 0, last = '', soft = false;
+    let restarts = 0, quick = 0, barren = 0, startedAt = 0, stopTimer = 0, restartTimer = 0, last = '', soft = false;
+    let best = '';           // the last transcript that was not empty: given back if the end result is empty
     let resolveDone;
     const finished = new Promise(r => { resolveDone = r; });
     const heard = () => join(join(done, cur), interim).replace(/\s+/g, ' ').trim();
-    const emit = () => { const t = heard(); if (t !== last) { last = t; safe(onPartial, t); } };
+    const emit = () => { const t = heard(); if (t) best = t; if (t !== last) { last = t; safe(onPartial, t); } };
 
     function close() {
       if (closed) return;
       closed = true; held = false;
       clearTimeout(stopTimer); clearTimeout(restartTimer);
       const r = rec; rec = null;
-      if (r && live) { try { r.abort(); } catch { /* ignore */ } }   // make sure the microphone is off
+      if (r && live) {                                     // make sure the microphone is off
+        try { r.abort(); } catch { /* ignore */ }
+        if (busyRec === r) busyUntil = Date.now() + REC_END_WAIT_MS;   // its end event is still to come
+      }
       live = false;
       micOffAt = Date.now();
       if (session === api) session = null;
-      resolveDone(cancelled ? '' : heard());
+      if (!busyRec) setAudio('auto');                      // otherwise its end event does this
+      resolveDone(cancelled ? '' : heard() || best);
     }
 
     function begin() {
       if (closed || !held) return;
+      // One recogniser at a time: wait until the one before has really ended (its end event), or
+      // until it has had long enough, and leave a short gap after that.
+      const now = Date.now();
+      if (busyRec) {
+        if (!busyUntil) busyUntil = now + REC_END_WAIT_MS;
+        if (now < busyUntil) { restartTimer = setTimeout(begin, 80); return; }
+        busyRec = null; busyUntil = 0; recEndedAt = 0;     // it never said so: go on without it
+      }
+      const gap = recEndedAt + REC_GAP_MS - now;
+      if (gap > 0) { restartTimer = setTimeout(begin, gap); return; }
       const r = rec = new Rec();
+      let errCode = '';
       dbg.starts++;
       r.lang = lang; r.interimResults = true; r.maxAlternatives = 1;
       // Chrome on Android repeats itself in continuous mode, so take one phrase at a time there.
-      try { r.continuous = !isAndroid; } catch { /* ignore */ }
+      // iOS too: continuous mode there is slow to give final words and slow to end after stop().
+      try { r.continuous = !isAndroid && !isIOS; } catch { /* ignore */ }
       r.onresult = e => {
         if (r !== rec || closed) return;
         dbg.results++;
@@ -467,25 +529,33 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
           else if (f && t.trim().toLowerCase().startsWith(f.toLowerCase())) f = t.trim();   // a repeat that grew
           else f = join(f, t.trim());
         }
+        if (!f && !i && (cur || interim)) return;          // a late empty result must not wipe what was heard
         cur = f; interim = i;
-        if (f || i) { everHeard = true; quickRefusals = 0; }
+        if (f || i) quickRefusals = 0;
         emit();
       };
       r.onerror = e => {
         if (r !== rec || closed) return;
         const code = e?.error || '';
+        errCode = String(code);
         dbg.lastError = String(code).slice(0, 40) + (e && e.message ? ' ' + String(e.message).slice(0, 60) : '');
         if (code === 'not-allowed' || code === 'service-not-allowed') {
           fatal = true;
           // A refusal that comes at once is usually not the owner saying no: the browser wanted a
           // real gesture (pointerdown is not one on touch screens, nor is our restart timer). Forgive
           // it once and let the UI try again from pointerup or click. A second one in a row, or a
-          // slow one (the owner answered the question with "Don't allow"), is final.
+          // slow one (the owner answered the question with "Don't allow"), is final. This also holds
+          // after the microphone has worked before: a later press must get the same second chance.
           const quick = Date.now() - startedAt < QUICK_REFUSAL_MS;
-          if (quick && quickRefusals === 0) {
+          if (quick && restarts > 0 && heard()) {
+            // Only the start-again from our timer was refused, after words were heard: the session
+            // ends with those words. The next press starts from a touch as usual, so this neither
+            // counts against the microphone nor moves the next start to the release.
+            soft = true;
+          } else if (quick && quickRefusals === 0) {
             quickRefusals = 1;
             soft = true;
-            retryListen = !everHeard;
+            retryListen = true;
             listenError = 'The microphone did not start. Tap the button to try again.';
           } else {
             micProblem = 'The microphone is not allowed for this page. You can type instead.';
@@ -507,26 +577,37 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
       r.onspeechstart = () => { dbg.speech++; };
       r.onend = () => {
         dbg.ends++; dbg.lastMs = Date.now() - startedAt;
+        // The real end, also of a recogniser this session has already let go of: the next one may start.
+        if (busyRec === r) { busyRec = null; busyUntil = 0; }
+        recEndedAt = micOffAt = Date.now();
+        if (!session) setAudio('auto');
         if (r !== rec) return;
         live = false; rec = null;
+        const got = !!(cur || interim);
         done = join(join(done, cur), interim); cur = ''; interim = '';   // keep what was heard, final or not
+        if (!fatal && Date.now() - startedAt >= QUICK_REFUSAL_MS) quickRefusals = 0;   // it ran: the microphone is allowed
         if (closed) return;
         quick = Date.now() - startedAt < 400 ? quick + 1 : 0;
-        if (held && !fatal && restarts < 40 && quick < 3) {
+        // Ended with an error other than plain silence and without a word: three of those in a row
+        // and it will not get better by trying again from a timer.
+        barren = !got && errCode && errCode !== 'no-speech' ? barren + 1 : 0;
+        if (held && !fatal && restarts < 40 && quick < 3 && barren < 3) {
           // The browser ended it by itself (iOS does after a short silence) while the button is still
           // held: start again and keep adding to the same transcript.
           restarts++;
-          restartTimer = setTimeout(begin, 120);
+          restartTimer = setTimeout(begin, REC_GAP_MS);
           return;
         }
         // A forgiven refusal of a restart, after words were already heard, is not a failure: the
         // session just ends, and stop() on release still returns those words.
-        const failed = held && (fatal || quick >= 3) && !(soft && heard());
+        const failed = held && (fatal || quick >= 3 || barren >= 3) && !(soft && heard());
         if (held && !fatal && quick >= 3) listenError = 'The microphone keeps switching off. You can type instead.';
+        else if (held && !fatal && barren >= 3) listenError = 'The microphone stopped by itself. Tap the button to try again.';
         close();
         if (failed) safe(onError, micProblem || listenError);
       };
-      try { r.start(); live = true; startedAt = Date.now(); }
+      setAudio('play-and-record');
+      try { r.start(); live = true; startedAt = Date.now(); busyRec = r; busyUntil = 0; }
       catch (err) {
         dbg.startError = String((err && err.name) || '') + ' ' + String((err && err.message) || '').slice(0, 80);
         rec = null; fatal = true;
@@ -551,7 +632,8 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
       _hide() { close(); },
     };
     session = api;
-    if (wasSpeaking) { dbg.waited++; restartTimer = setTimeout(begin, 350); }
+    const wait = speechFreeAt - Date.now();
+    if (wait > 0) { dbg.waited++; restartTimer = setTimeout(begin, wait); }
     else begin();
     return closed ? deadSession() : api;
   }
