@@ -148,8 +148,16 @@ export function trimHistory(turns, budget = HISTORY_BUDGET) {
   return turns.slice(start);
 }
 
-// Plain words for the owner; the raw error only goes to the console.
+// Plain words for the owner, followed by the browser's own short error text so that a failure
+// on a phone (where there is no console to read) can be reported and diagnosed.
 function describeError(err) {
+  const d = describeErrorPlain(err);
+  const raw = (((err && err.name) || '') + ' ' + ((err && err.message) || err || '')).replace(/\s+/g, ' ').trim().slice(0, 220);
+  if (raw) d.detail += ' Details: ' + raw;
+  return d;
+}
+
+function describeErrorPlain(err) {
   const text = ((err && err.name) || '') + ' ' + ((err && err.message) || err || '');
   if (/integrity/i.test(text)) return { state: 'error', detail: 'The download was not what was expected, so it was not used. Remove it and try again later.' };
   if (/quota|storage|disk/i.test(text)) return { state: 'error', detail: 'Not enough free space on this device for the download.' };
