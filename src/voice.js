@@ -43,6 +43,9 @@
 //   voice.speakReason, voice.listenReason   the same, one each.
 //   voice.privacyNote              a sentence the settings sheet should show next to the microphone.
 //   voice.onChange(fn) -> unsubscribe       fn() when voices load, mute flips, or canListen changes.
+//   voice.refreshAudio()           the picture (and with it, on iPhone, the sound helper) was lost: ask
+//                                  for the sound mode again. Safe to call at any time.
+//   voice.debug                    counters and facts for the "For fixing problems" lines (text only).
 //
 // PRIVACY NOTES FOR THE NEXT PERSON
 //   - Speech to text is done by the browser. Chrome sends the audio to Google and Safari may send it
@@ -66,9 +69,14 @@
 //       no recogniser starts before the one before it has really ended (REC_END_WAIT_MS at most);
 //       speech is only cancelled when something is really speaking, and the microphone then waits
 //       SPEECH_CUT_SETTLE_MS (SPEECH_END_SETTLE_MS after speech that ended by itself);
-//       navigator.audioSession, where it exists, is set to 'play-and-record' while listening and back
-//       to 'auto' afterwards, because speaking can leave the sound system in a play-only state;
+//       navigator.audioSession, where it exists, is set to 'play-and-record' before the first word is
+//       spoken and before every recording, and never set back (measured: once the page has spoken in
+//       another mode the microphone hears silence until a reload);
 //       words that were heard are never replaced by a later empty result.
+//   - With a big brain loaded the phone is short of memory, and it can take the graphics memory back
+//     or restart a helper process. The sound mode is then asked for again (voice.refreshAudio, called
+//     by chat.js when the picture is lost) and voice.debug says what the sound system reports
+//     (audioType, audioState, audioSets, audioChanges, gpuLost), so a picture of the screen shows it.
 
 const MUTE_KEY = 'ai-office.voice.muted';
 const OLD_MUTE_KEY = 'aiOffice.voice.muted';   // the name used before; read once, then removed
@@ -290,8 +298,23 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
   // Measured on the owner's iPhone: once the page has spoken in any other mode, the microphone gives
   // silence until a reload, and switching the mode afterwards is too late. So the page asks for
   // 'play-and-record' at the first tap, before anything is spoken, and never leaves it.
-  function setAudio() {
-    try { if (audioSession && audioSession.type !== 'play-and-record') audioSession.type = 'play-and-record'; } catch { /* ignore */ }
+  // setAudio() is called before every utterance and before every recogniser start, so nothing is
+  // ever spoken in another mode, whoever asked for it (a reply, their own chats, the unlock tap).
+  // force: write the mode even when it already reads right (after the system restarted its sound
+  // helper the value the page reads can be stale).
+  function setAudio(force) {
+    if (!audioSession) return;
+    try {
+      if (force === true || audioSession.type !== 'play-and-record') { audioSession.type = 'play-and-record'; dbg.audioSets++; }
+    } catch { /* ignore */ }
+  }
+  if (audioSession && typeof audioSession.addEventListener === 'function') {
+    // 'interrupted' (a call, Siri, another app) and back: counted, and the mode is asked for again.
+    try { audioSession.addEventListener('statechange', () => { dbg.audioChanges++; if (!session && !current) setAudio(); }); } catch { /* ignore */ }
+  }
+  function refreshAudio() {
+    dbg.gpuLost++;
+    setAudio(true);
   }
 
   function speak(personId, text, { onStart, onEnd, onWord } = {}) {
@@ -308,6 +331,9 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
 
   function pump() {
     if (current || !queue.length || pumpTimer) return;
+    // Never speak while the microphone is on (listen() empties the queue, so this is for a speak()
+    // that arrives during a recording): wait for it to go off.
+    if (session) { pumpTimer = setTimeout(() => { pumpTimer = 0; pump(); }, 200); return; }
     // Speaking straight after cancel() gets swallowed, and straight after the microphone it can be quiet.
     const audible = synth && !muted && !blocked;
     let wait = Math.max(lastCancel + 90, audible ? micOffAt + MIC_SETTLE_MS : 0) - Date.now();
@@ -348,7 +374,7 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
     };
     keep.add(u);
     item.audible = true;
-    if (!session) setAudio('auto');
+    setAudio();                                           // before every utterance, in every path
     try {
       if (synth.paused) synth.resume();                   // can be stuck paused after the tab was in the background
       synth.speak(u);
@@ -395,7 +421,15 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
     if (--item.job.left <= 0) item.job.end();
     pump();
     // On iPhone the voice can keep hold of the sound system after its last word: tell it to let go.
-    if (isIOS && !current && queue.length === 0) { try { synth.cancel(); } catch { /* ignore */ } }
+    // A slow brain sends its sentences one by one with gaps, so this also runs between two sentences
+    // of one reply: the time is noted, so the next sentence (pump) and the microphone (listen) both
+    // keep clear of this cancel.
+    if (isIOS && synth && !current && queue.length === 0) {
+      try { synth.cancel(); } catch { /* ignore */ }
+      lastCancel = Date.now();
+      speechFreeAt = Math.max(speechFreeAt, lastCancel + SPEECH_END_SETTLE_MS);
+      keep.clear();
+    }
   }
 
   function stop() {
@@ -501,7 +535,6 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
       live = false;
       micOffAt = Date.now();
       if (session === api) session = null;
-      if (!busyRec) setAudio('auto');                      // otherwise its end event does this
       resolveDone(cancelled ? '' : heard() || best);
     }
 
@@ -586,7 +619,6 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
         // The real end, also of a recogniser this session has already let go of: the next one may start.
         if (busyRec === r) { busyRec = null; busyUntil = 0; }
         recEndedAt = micOffAt = Date.now();
-        if (!session) setAudio('auto');
         if (r !== rec) return;
         live = false; rec = null;
         const got = !!(cur || interim);
@@ -612,7 +644,8 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
         close();
         if (failed) safe(onError, micProblem || listenError);
       };
-      setAudio('play-and-record');
+      setAudio();
+      dbg.audioAtStart = audioSession ? String(audioSession.type || '').slice(0, 20) : '';
       try { r.start(); live = true; startedAt = Date.now(); busyRec = r; busyUntil = 0; }
       catch (err) {
         dbg.startError = String((err && err.name) || '') + ' ' + String((err && err.message) || '').slice(0, 80);
@@ -653,7 +686,8 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
 
   // ---------------------------------------------------------------- public
   // Counters for the settings sheet's "For fixing problems" lines: there is no console on a phone.
-  const dbg = { starts: 0, results: 0, lastError: '', ends: 0, audio: 0, speech: 0, lastMs: 0, startError: '', waited: 0 };
+  const dbg = { starts: 0, results: 0, lastError: '', ends: 0, audio: 0, speech: 0, lastMs: 0, startError: '', waited: 0,
+    audioSets: 0, audioChanges: 0, gpuLost: 0, audioAtStart: '' };
   const speakReason = () => (!synth ? 'This browser cannot speak out loud. Replies are shown as text.' : speakError);
   const listenReason = () => (!Rec ? 'This browser cannot turn speech into text. You can type instead.' : micProblem || listenError);
 
@@ -670,10 +704,14 @@ export function createVoice({ allowRemoteVoices = false } = {}) {
     get debug() {
       let voices = 0;
       try { voices = synth ? synth.getVoices().length : 0; } catch { /* ignore */ }
-      return Object.assign({ hasRecognition: !!Rec, micProblem: micProblem || '', listenError: listenError || '', voices, canSpeak: !!synth, muted }, dbg);
+      // What the sound system says right now. 'none' = this browser has no navigator.audioSession.
+      let audioType = 'none', audioState = '';
+      try { if (audioSession) { audioType = String(audioSession.type || '').slice(0, 20); audioState = String(audioSession.state || '').slice(0, 20); } } catch { /* ignore */ }
+      return Object.assign({ hasRecognition: !!Rec, micProblem: micProblem || '', listenError: listenError || '', voices, canSpeak: !!synth, muted,
+        audioType, audioState, unlocked }, dbg);
     },
     privacyNote: 'Your browser turns your speech into text. To do that it may send the sound to its maker, such as Apple or Google.',
-    unlock, speak, stop, listen, setMuted, describe,
+    unlock, speak, stop, listen, setMuted, describe, refreshAudio,
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
   };
 }

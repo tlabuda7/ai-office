@@ -62,7 +62,7 @@ export const MODELS = [
 
 // Settings for short spoken replies.
 const CHAT_OPTS = { context_window_size: 2048 };
-const PARAMS = { max_tokens: 90, temperature: 0.7, top_p: 0.9, frequency_penalty: 0.3 };
+const PARAMS = { max_tokens: 90, temperature: 0.5, top_p: 0.85, frequency_penalty: 0.3 };   // cooler than usual: a 1B model at 0.7 wanders off ("I do not know" for Paris)
 const BOOT_MS = 15000;       // how long the worker may take to say it is alive
 const SILENCE_MS = 60000;    // give up on a reply when nothing arrives for this long
 

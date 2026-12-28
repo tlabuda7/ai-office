@@ -33,8 +33,12 @@
 //       newer reply) it resolves with what was said so far, possibly ''. Unknown person: ''.
 //       A stopped reply is remembered only up to its last whole sentence (nothing if it had none).
 //       Even with a model running, a few short factual questions (sums, the date, the weather,
-//       the news, who are you, who are the others) are answered by the scripted engine, which
-//       gets them right.
+//       the news, who are you, who are the others, a bare "okay", a joke) are answered by the
+//       scripted engine, which gets them right. A line the microphone garbled ("the", "hm what")
+//       gets "I did not catch that" and is not remembered. An attempt to turn the person into
+//       someone else ("talk like a pirate") gets one of their own refusals (personas.js). A sum inside a longer line is worked out here and given to the model.
+//       The model's text is tidied as it streams (speakable.js: clean, polish): no helpdesk
+//       closing lines, no sentence repeated from the reply before.
 //   brain.reset(personId)                  forget the conversation with that person, including
 //       a reply that is still being written
 //   brain.persona(personId) -> { id, name, role, blurb } | null
@@ -64,9 +68,9 @@
 // other project sites. Everything read back is validated for that reason. forget() deletes
 // the webllm/ caches whole, including a model another project of the account stored there.
 
-import { PERSON_IDS, getPersona, buildMessages } from './personas.js';
-import { createScripted } from './scripted.js';
-import { clean, finish, shouldStop, sentences, endsSentence } from './speakable.js';
+import { PERSON_IDS, getPersona, buildMessages, isSwap, stayLine } from './personas.js';
+import { createScripted, solveMath } from './scripted.js';
+import { clean, finish, polish, shouldStop, sentences, endsSentence } from './speakable.js';
 import { MODELS, createLocalEngine } from './local.js';
 import { createFakeEngine } from './fake.js';
 
@@ -137,16 +141,51 @@ export function wholeSentences(text) {
 }
 
 // The newest turns that fit the budget, oldest dropped first, always whole exchanges.
+// The budget is in characters of plain English (about four to a token). Letters of other scripts
+// and emoji cost a token or more each, so they count four times: a typed line of those must not
+// push the prompt past the model's context (the model then fails instead of answering).
+export function weight(text) {
+  const s = String(text == null ? '' : text);
+  let n = s.length;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0x24f) n += 3;
+  return n;
+}
+
 export function trimHistory(turns, budget = HISTORY_BUDGET) {
   let start = turns.length, used = 0;
   while (start >= 2) {
-    const cost = turns[start - 2].text.length + turns[start - 1].text.length;
+    const cost = weight(turns[start - 2].text) + weight(turns[start - 1].text);
     if (used + cost > budget) break;
     used += cost;
     start -= 2;
   }
   return turns.slice(start);
 }
+
+// A sum inside a longer thought goes to the model (see scripted.sure), and small models are bad
+// at sums. So the sum is worked out here (scripted.js: a tiny parser, never eval) and handed to
+// the model as a fact for this one reply.
+export function sumNote(text) {
+  let sum = null;
+  try { sum = solveMath(text); } catch (err) { sum = null; }
+  if (!sum || sum.zero || sum.value == null) return '';
+  return `A calculator says: ${sum.say} is ${sum.value}. Use that number.`;
+}
+
+// What the microphone makes of a cough or half a word: one to four little words with nothing in
+// them ("the", "hm what", "and uh"). A model answers such a line with something made up, so the
+// person says they did not catch it instead.
+const NOISE = new Set(['the', 'a', 'an', 'um', 'uh', 'er', 'erm', 'hm', 'hmm', 'mm', 'of', 'to', 'huh']);
+const ALSO = new Set(['and', 'oh', 'ah', 'what', 'so', 'but', 'or']);      // noise only next to noise
+export function misheard(text) {
+  const words = String(text == null ? '' : text).toLowerCase().replace(/[^a-z' ]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+  if (!words.length || words.length > 4) return false;
+  return words.some(w => NOISE.has(w)) && words.every(w => NOISE.has(w) || ALSO.has(w));
+}
+
+// Short lines the script answers better than a small model, on top of scripted.sure(): a bare
+// "okay" (the model answers it with a non sequitur) and jokes (the model fumbles the punchline).
+const SCRIPT_TOO = { ack: 1, joke: 1 };
 
 // Plain words for the owner, followed by the browser's own short error text so that a failure
 // on a phone (where there is no console to read) can be reported and diagnosed.
@@ -413,8 +452,14 @@ export function createBrain() {
     writeJSON(STORE_HISTORY, { v: 1, people: history });
   }
 
-  async function viaScript(personId, text, activity, emit, signal, brainMode) {
-    const line = scripted.reply(personId, text, { activity, brain: brainMode });
+  let stays = 0;                         // how often somebody declined to become someone else
+
+  function viaScript(personId, text, activity, emit, signal, brainMode) {
+    return sayLine(scripted.reply(personId, text, { activity, brain: brainMode }), emit, signal);
+  }
+
+  // A ready-made line, said one word at a time like a model would.
+  async function sayLine(line, emit, signal) {
     await sleep(280);                    // a short beat, as if thinking
     const words = line.split(' ');
     let said = '';
@@ -428,7 +473,10 @@ export function createBrain() {
   }
 
   async function viaModel(personId, text, activity, emit, signal) {
-    const messages = buildMessages(personId, trimHistory(history[personId]), text, activity);
+    // A new line that is heavy by itself (see weight) leaves less room for what came before.
+    const turns = trimHistory(history[personId], HISTORY_BUDGET - Math.max(0, weight(text) - MAX_TEXT));
+    const prev = turns.length ? turns[turns.length - 1].text : '';   // their last reply, to avoid repeats
+    const messages = buildMessages(personId, turns, text, activity, sumNote(text));
     let frozen = null;                   // the text at the moment we decided it was long enough
     let shown = '';
     let result;
@@ -439,16 +487,17 @@ export function createBrain() {
         meta: { personId, userText: text, activity },
         onRaw: raw => {
           if (frozen !== null || signal.aborted) return;
-          const speakable = clean(raw);
+          const tidy = polish(clean(raw), { prev, partial: true });
+          const speakable = tidy.text;
           if (speakable && speakable !== shown) { shown = speakable; emit(speakable); }
-          if (shouldStop(speakable)) { frozen = speakable; engine.interrupt(); }
+          if (tidy.stop || shouldStop(speakable)) { frozen = speakable; engine.interrupt(); }
         },
       });
     } finally {
       if (mark === 'reply') setMark('');
     }
     if (signal.aborted) return shown;
-    const done = finish(frozen !== null ? frozen : result.text);
+    const done = polish(finish(frozen !== null ? frozen : result.text), { prev }).text;
     if (done && done !== shown) emit(done);
     return done;
   }
@@ -478,8 +527,15 @@ export function createBrain() {
       try {
         if (controller.signal.aborted) return '';
         let out = '';
-        // Sums and "what I cannot know" answers stay with the script: it gets them right.
-        if (st.state === 'ready' && text && !scripted.sure(text)) {
+        // Sums and "what I cannot know" answers stay with the script: it gets them right. So do
+        // a bare "okay", a joke, and a line the microphone garbled.
+        const garbled = st.state === 'ready' && misheard(text) && scripted.intentOf(text) !== 'ack';   // "hm" is an answer
+        // "Talk like a pirate": the person declines in their own words. A small model would go
+        // along, and stay a pirate for as long as that reply is in its history.
+        if (st.state === 'ready' && isSwap(text)) out = await sayLine(stayLine(personId, stays++), emit, controller.signal);
+        const scriptIt = !!out || garbled || scripted.sure(text)
+          || (text.length <= 80 && Object.prototype.hasOwnProperty.call(SCRIPT_TOO, scripted.intentOf(text)));
+        if (st.state === 'ready' && text && !scriptIt) {
           try {
             out = await viaModel(personId, text, activity, emit, controller.signal);
             if (out) failures = 0;
@@ -499,12 +555,13 @@ export function createBrain() {
           const brainMode = st.state === 'ready' ? 'ready'
             : (st.state === 'downloading' || st.state === 'loading') ? 'busy'
               : (st.state === 'unsupported' && !forcedScripted) ? 'unsupported' : 'none';
-          out = await viaScript(personId, text, typeof activity === 'string' ? activity : '', emit, controller.signal, brainMode);
+          // A garbled line gets the script's "I did not catch that" (its answer to silence).
+          out = await viaScript(personId, garbled ? '' : text, typeof activity === 'string' ? activity : '', emit, controller.signal, brainMode);
         }
         // A stopped reply is kept only up to its last whole sentence, so half sentences never
         // go back to the model as "what I said". After reset() nothing is kept at all.
         const keep = controller.signal.aborted ? wholeSentences(out) : out;
-        if (keep && text && born === epoch[personId]) remember(personId, text, keep);
+        if (keep && text && !garbled && born === epoch[personId]) remember(personId, text, keep);
         return out;
       } catch (err) {
         console.warn('brain: reply failed', err);

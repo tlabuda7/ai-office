@@ -43,6 +43,17 @@
 //
 // localStorage: ai-office.chat.ambientVoice '1' | '0'   speak their own chats out loud (default off)
 //               ai-office.chat.hinted       '1'         the first-visit hint has done its job
+//               ai-office.chat.alive        {"v":1,"live":true,"brain":"<model id or empty>","n":0}
+//                 live is true while the page is on screen and false once it was put away in the
+//                 normal way. Still true at the next start = the phone threw the page away while it
+//                 was in use, which is what it does when memory runs out. brain is the brain that was
+//                 loading or running then; n counts such restarts in a row. Checked on every read.
+//
+// MEMORY: a big brain can be more than the phone has room for. The phone does not say so: it
+// restarts the page, or takes the graphics memory back, and with that the microphone can go quiet.
+// So (see "Restarts and memory" below): a brain that was in use when the page was thrown away is
+// switched off instead of started again, the owner is told in plain words to pick a smaller one,
+// and the code shown with "I did not catch that" says what the sound system and the page reported.
 
 const MAX_INPUT = 500;          // longest message, in characters
 const HEAD_UP = 0.36;           // metres from the neck pivot to just above the hair
@@ -54,6 +65,8 @@ const LATCH_QUIET_MS = 15000;   // with no finger on the button: off after this 
 const FAR_PX = 45;              // fewer pixels per metre than this: the people are small, so their own chats get a small bubble
 const KEY_AMBIENT = 'ai-office.chat.ambientVoice';
 const KEY_HINTED = 'ai-office.chat.hinted';
+const KEY_ALIVE = 'ai-office.chat.alive';
+const CUT_GRACE_MS = 600;       // a press that cut a reply off: the microphone starts this much later, so a tap may last longer
 
 const $ = id => document.getElementById(id);
 const readFlag = key => { try { return localStorage.getItem(key) === '1'; } catch (err) { return false; } };
@@ -105,6 +118,66 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
   let lastSaid = '';              // the owner's last message to the active person
   let noteTimer = 0;
   let destroyed = false;
+
+  // ---------- Restarts and memory ----------
+
+  const modelIds = (() => { try { return brain.models().map(m => String(m.id)); } catch (err) { return []; } })();
+  const labelOf = id => { try { const m = brain.models().find(x => x.id === id); return m ? String(m.label).toLowerCase() : ''; } catch (err) { return ''; } };
+  // Everything read back is checked: other pages of the same site address can write this key.
+  function readAlive() {
+    try {
+      const raw = localStorage.getItem(KEY_ALIVE);
+      if (!raw || raw.length > 300) return null;
+      const o = JSON.parse(raw);
+      if (!o || typeof o !== 'object' || o.v !== 1 || typeof o.live !== 'boolean') return null;
+      const n = Number.isInteger(o.n) && o.n >= 0 && o.n < 100 ? o.n : 0;
+      return { live: o.live, brain: typeof o.brain === 'string' && modelIds.includes(o.brain) ? o.brain : '', n };
+    } catch (err) { return null; }
+  }
+  const before = readAlive();
+  const restarted = !!(before && before.live);             // the page was thrown away while on screen
+  const restarts = restarted ? before.n + 1 : 0;           // how often in a row
+  const crashedBrain = restarted ? before.brain : '';      // the brain in use at that moment, if any
+  let aliveBrain = '', aliveRaw = '';
+  function writeAlive() {
+    const live = !destroyed && !document.hidden;
+    const raw = JSON.stringify({ v: 1, live, brain: live ? aliveBrain : '', n: live ? restarts : 0 });
+    if (raw === aliveRaw) return;
+    aliveRaw = raw;
+    try { localStorage.setItem(KEY_ALIVE, raw); } catch (err) { /* storage is optional */ }
+  }
+  // Put away in the normal way (another tab, another app, a reload by the owner): not a crash.
+  const putAway = () => { aliveRaw = JSON.stringify({ v: 1, live: false, brain: '', n: 0 }); try { localStorage.setItem(KEY_ALIVE, aliveRaw); } catch (err) { /* storage is optional */ } };
+  listen(window, 'pagehide', putAway);
+  listen(window, 'pageshow', writeAlive);
+  listen(document, 'visibilitychange', () => { if (document.hidden) putAway(); else writeAlive(); });
+  writeAlive();
+
+  // What the owner is told. Plain words, and what to do about it.
+  let crashNote = '';             // shown in settings until a brain is started or removed
+  let memoryNote = '';            // shown once in the talk bar
+  if (crashedBrain) {
+    const label = labelOf(crashedBrain) || 'chosen';
+    const smallest = modelIds[0] === crashedBrain;
+    crashNote = `The phone restarted this page while the ${label} brain was in use, most likely because it ran out of memory. `
+      + `So that brain was not started again. ${smallest ? 'You can try it once more, or carry on with simple replies.' : 'Pick a smaller brain: it needs less memory.'}`;
+    memoryNote = `The phone restarted this page, most likely for lack of memory. The ${label} brain is switched off: ${smallest ? 'see settings.' : 'pick a smaller one in settings.'}`;
+  }
+  let gpuLost = 0;                // times the picture (and the graphics memory) was taken away on this visit
+  let misses = 0;                 // recordings in a row in which nothing was heard
+  const bigBrain = () => {        // label of the running brain when it is not the smallest one, else ''
+    try { const st = brain.status(); return st.engine === 'local' && st.state === 'ready' && st.modelId && st.modelId !== modelIds[0] ? labelOf(st.modelId) : ''; } catch (err) { return ''; }
+  };
+  if (canvas) {
+    // On an iPhone the picture, a brain and the sound all go through one helper. When the phone takes
+    // that helper's memory back the picture is lost first, and this is the only sign the page gets.
+    listen(canvas, 'webglcontextlost', () => {
+      gpuLost++;
+      if (typeof voice.refreshAudio === 'function') { try { voice.refreshAudio(); } catch (err) { /* optional */ } }
+      const big = bigBrain();
+      if (big && activeId && !session) setNote(`The phone ran short of memory just now. If talking stops working, pick a smaller brain than the ${big} one in settings.`, 12000);
+    });
+  }
 
   // ---------- Speech bubbles ----------
 
@@ -251,7 +324,15 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
   function micCode() {
     const v = voice && voice.debug;
     if (!v) return '';
-    return ` [t${v.starts} e${v.ends} s${v.audio} v${v.speech} h${v.results} ${v.lastMs}ms w${v.waited} ${v.lastError || '-'} ${v.startError || '-'}]`;
+    // After the old part: the sound mode when the microphone started and what the sound system says
+    // now (pr = play-and-record, which is what it must be), how often the mode had to be set (x) and
+    // how often the system changed it (c), r = restarts of the page by the phone in a row before this
+    // visit, g = times the graphics memory was lost on this visit, b = the brain in use.
+    const short = t => (t === 'play-and-record' ? 'pr' : String(t || '-').slice(0, 12));
+    let b = '-';
+    try { const st = brain.status(); b = st.engine === 'claude' ? 'claude' : st.engine === 'local' && st.state === 'ready' ? labelOf(st.modelId) || 'on' : st.state === 'downloading' || st.state === 'loading' ? 'starting' : '-'; } catch (err) { /* keep - */ }
+    return ` [t${v.starts} e${v.ends} s${v.audio} v${v.speech} h${v.results} ${v.lastMs}ms w${v.waited} ${v.lastError || '-'} ${v.startError || '-'}`
+      + ` au:${short(v.audioAtStart)}>${short(v.audioType)}/${String(v.audioState || '-').slice(0, 12)} x${v.audioSets || 0} c${v.audioChanges || 0} r${restarts} g${gpuLost} b:${b}]`;
   }
 
   function setNote(text, forMs = 0) {
@@ -307,6 +388,7 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     el.talk.inert = false;
     el.talk.classList.add('on');
     setTyping(typing, false);
+    if (memoryNote) { setNote(memoryNote, 15000); memoryNote = ''; }   // once, where the owner is looking
   }
 
   // The conversation with this person is over.
@@ -410,6 +492,7 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
   let pressedAt = 0;
   let listenTimer = 0;
   let listenStart = 0;
+  let cutReply = false;           // the current press cut speech off, so its microphone started a little late
 
   // The microphone's time limit. Held: it sends at LISTEN_MAX_MS. Not held (latched): it switches
   // off and sends nothing after LATCH_QUIET_MS without a new word, so a brush against the button
@@ -435,6 +518,12 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     if (!activeId || session) return;
     if (!voice.canListen) { setTyping(true, false); return; }
     const id = activeId;
+    // A reply that is still being written or spoken is stopped here (with a big brain that is the
+    // usual case: it answers slowly). When speech was cut off, voice.listen() holds the microphone
+    // back for a moment so the speech can let go of the sound (its "waited" counter goes up), which
+    // is why such a press gets a longer "tap" (see letGo).
+    const waitedBefore = voice.debug ? voice.debug.waited : 0;
+    cutReply = false;
     interrupt();
     hideBubble(id);
     // No voice.unlock() here: on iPhone the speech engine must not be touched in the same touch
@@ -453,6 +542,7 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
       },
     });
     if (failed) { session = null; return; }                // it could not even start
+    cutReply = !!voice.debug && voice.debug.waited > waitedBefore;
     el.talk.classList.add('listening');
     el.mic.setAttribute('aria-pressed', 'true');
     mood(id, 'listening');
@@ -476,11 +566,19 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
       if (activeId !== id || session || destroyed) return;   // gone, or talking again already
       const heard = tidy(text);
       restNote();
-      if (heard) { send(id, heard); return; }
+      if (heard) { misses = 0; send(id, heard); return; }
       mood(id, null);
       showLast();
-      if (!voice.canListen) setTyping(true, false);
-      else setNote('I did not catch that. Hold the button and try again.' + micCode(), 12000);
+      misses++;
+      if (!voice.canListen) { setTyping(true, false); return; }
+      // Twice in a row with a big brain running: say what is most likely going on and what helps.
+      const big = misses >= 2 ? bigBrain() : '';
+      const words = big
+        ? `I did not catch that again. The ${big} brain may leave the phone too little memory for the microphone: reload the page, or pick a smaller brain in settings.`
+        : gpuLost || restarted
+          ? 'I did not catch that. The phone ran short of memory earlier: if this keeps happening, reload the page and pick a smaller brain.'
+          : 'I did not catch that. Hold the button and try again.';
+      setNote(words + micCode(), big || gpuLost || restarted ? 20000 : 12000);
     });
   }
 
@@ -515,7 +613,9 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     if (!session) return;
     // A short tap, or a press the system took away (the microphone question on iOS does that):
     // keep listening, the next tap sends.
-    if (e.type !== 'pointerup' || performance.now() - pressedAt < TAP_MS) { latch('Listening. Tap to send'); return; }
+    // After cutting a reply off the microphone starts a little later, so a slightly longer press is
+    // still a tap there: it would otherwise send before anything could be heard.
+    if (e.type !== 'pointerup' || performance.now() - pressedAt < TAP_MS + (cutReply ? CUT_GRACE_MS : 0)) { latch('Listening. Tap to send'); return; }
     stopListening(true);
   };
   listen(el.mic, 'pointerup', letGo);
@@ -580,8 +680,12 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     st = st || brain.status();
     const busy = st.state === 'downloading' || st.state === 'loading';
     const ready = st.state === 'ready';
-    el.brainStatus.textContent = st.detail || '';
-    el.brainStatus.hidden = st.state === 'idle' && /^Simple replies for now/.test(st.detail || '');   // the paragraph below says it better
+    // Started again by the owner (or by anything else): the note about the restart has done its job.
+    if (crashNote && (busy || ready)) crashNote = '';
+    const plain = st.state === 'idle' && /^Simple replies for now/.test(st.detail || '');   // the paragraph below says it better
+    const status = crashNote ? crashNote + (plain || !st.detail ? '' : ' ' + st.detail) : st.detail || '';
+    if (el.brainStatus.textContent !== status) el.brainStatus.textContent = status;
+    el.brainStatus.hidden = plain && !crashNote;
     el.gear.classList.toggle('busy', busy);
     el.meter.hidden = !busy;
     if (busy) {
@@ -685,7 +789,9 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
       `Speech to text: ${v.hasRecognition ? 'offered' : 'not offered'}; tries ${v.starts || 0}; ended ${v.ends || 0}; sound ${v.audio || 0}; voice ${v.speech || 0}; heard ${v.results || 0}; last ${v.lastMs || 0} ms; waited ${v.waited || 0}`,
       `Speech to text errors: ${v.lastError || 'none'}; ${v.startError || 'no start error'}${v.micProblem ? '; blocked' : ''}${v.listenError ? '; ' + v.listenError : ''}`,
       `Speaking: ${v.canSpeak ? 'offered' : 'not offered'}; voices ${v.voices || 0}; ${v.muted ? 'muted' : 'on'}`,
-      'Page version: 28 December, h',
+      `Sound mode: ${v.audioType || 'none'}${v.audioState ? ', ' + v.audioState : ''}; at last recording ${v.audioAtStart || '-'}; set ${v.audioSets || 0}; changed by the system ${v.audioChanges || 0}; unlocked ${v.unlocked ? 'yes' : 'no'}`,
+      `Memory: page restarted by the phone ${restarted ? 'yes, ' + restarts + ' in a row' : 'no'}${crashedBrain ? ' (with the ' + labelOf(crashedBrain) + ' brain)' : ''}; graphics lost ${gpuLost}; misses in a row ${misses}`,
+      'Page version: 28 December, i',
       `Graphics for a brain (WebGPU): ${navigator.gpu ? 'yes' : 'no'}`,
       `Inside Claude: ${window.claude ? 'yes' : 'no'}; Claude voice ${v.claudeVoice ? 'yes' : 'no'}; Claude listening ${v.claudeDictation ? 'yes' : 'no'}`,
       `Brain: ${st.engine}, ${st.state}${st.modelId ? ', ' + st.modelId : ''}`,
@@ -735,6 +841,7 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     interrupt();
     if (activeId) hideBubble(activeId);
     el.remove.disabled = true;
+    crashNote = '';
     const done = () => { el.remove.disabled = false; if (!destroyed) checkDevice(); };   // the status line says how it went
     Promise.resolve().then(() => brain.forget()).then(done, done);
   });
@@ -753,7 +860,28 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
     forgetTimer = setTimeout(() => { el.forgetDone.textContent = ''; }, 4000);
   });
 
-  cleanups.push(brain.onStatus(st => { if (!destroyed) { renderBrain(st); if (activeId) el.role.textContent = roleText(activeId); } }));
+  let lastState = '', stalledSaid = false;
+  const onBrain = st => {
+    if (destroyed) return;
+    renderBrain(st);
+    if (activeId) el.role.textContent = roleText(activeId);
+    // For the restart check: which brain is loading or running right now.
+    aliveBrain = (st.state === 'ready' && st.engine === 'local') || st.state === 'loading' || st.state === 'downloading' ? String(st.modelId || '') : '';
+    writeAlive();
+    // A running brain that stops (the phone took its memory, or it failed twice) and a brain that
+    // was not started because it never finished last time: say so where the owner is looking.
+    const dropped = lastState === 'ready' && st.state === 'error';
+    const stalled = !!st.stalled && !stalledSaid;
+    if (st.stalled) stalledSaid = true;
+    lastState = st.state;
+    if (!dropped && !stalled) return;
+    const label = labelOf(st.modelId);
+    const smaller = st.modelId && st.modelId !== modelIds[0] ? ' Pick a smaller one in settings: it needs less memory.' : ' See settings.';
+    const words = dropped ? `The ${label ? label + ' ' : ''}brain stopped, most likely for lack of memory. Simple replies for now.${smaller}`
+      : `The ${label ? label + ' ' : ''}brain did not finish last time, so it was not started.${smaller}`;
+    if (activeId && !session) setNote(words, 15000); else memoryNote = words;
+  };
+  cleanups.push(brain.onStatus(onBrain));
   if (typeof voice.onChange === 'function') cleanups.push(voice.onChange(() => { if (!destroyed) renderVoice(); }));
 
   // ---------- Start ----------
@@ -767,12 +895,20 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
   if (typeof onSelect === 'function') { const off = onSelect(onSelection); if (typeof off === 'function') cleanups.push(off); }
   measure();
   // A brain downloaded on an earlier visit starts by itself; this never downloads anything.
-  try { Promise.resolve(brain.resume()).catch(() => {}); } catch (err) { /* stays on simple replies */ }
+  // Not the one that was in use when the phone threw the page away: starting it again would end
+  // the same way, over and over. It is switched off like the Stop button does (files and choice are
+  // kept, and it stays off on later visits too) until the owner starts it or removes it.
+  try {
+    try { lastState = brain.status().state; } catch (err) { /* not known yet */ }
+    if (crashedBrain && typeof brain.unload === 'function') Promise.resolve(brain.unload()).catch(() => {}).then(() => { if (!destroyed) renderBrain(); });
+    else Promise.resolve(brain.resume()).catch(() => {});
+  } catch (err) { /* stays on simple replies */ }
 
   function destroy() {
     if (destroyed) return;
     if (activeId) { const id = activeId; leave(id); activeId = null; }
     destroyed = true;
+    putAway();
     clearTimeout(noteTimer); clearTimeout(listenTimer); clearTimeout(forgetTimer);
     for (const off of cleanups) { try { if (typeof off === 'function') off(); } catch (err) { /* keep going */ } }
     if (sizes) sizes.disconnect();
