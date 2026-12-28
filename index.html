@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>AI office diorama</title>
+<meta name="claude:search" content="A 3D low-poly diorama of a small upstairs office on a Tokyo back street at dusk, with three characters at their desks, a task board on the wall, a vending machine, a bike, a streetlamp and power lines. Drag to turn the block, pinch to zoom and tap a character to make them look up. A static scene, the first step of a voice-controlled AI agent office.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@500;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    /* Layout: one full-screen canvas; a name card and a hint float over it at the bottom. */
+    --sky-top: #141a3a;
+    --sky-mid: #3a3565;
+    --sky-low: #c96f5a;
+    --ink: #fdf3e3;
+    --card: rgba(20, 22, 44, 0.78);
+    --accent: #ffc56b;
+    --font-display: "Zen Maru Gothic", "Hiragino Maru Gothic ProN", "Avenir Next", system-ui, sans-serif;
+    --font-body: "Zen Maru Gothic", "Avenir Next", system-ui, sans-serif;
+    color-scheme: dark;
+  }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: linear-gradient(180deg, var(--sky-top) 0%, var(--sky-mid) 48%, var(--sky-low) 100%);
+    color: var(--ink);
+    font-family: var(--font-body);
+    overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none;
+  }
+  #scene { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #overlay {
+    position: fixed; left: 16px; right: 16px; bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+    pointer-events: none;
+  }
+  #card {
+    background: var(--card);
+    border: 1px solid rgba(255, 197, 107, 0.35);
+    border-radius: 14px;
+    padding: 10px 16px;
+    text-align: center;
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    opacity: 0; transform: translateY(6px);
+    transition: opacity .2s, transform .2s;
+  }
+  #card.on { opacity: 1; transform: none; }
+  #card b { display: block; font-family: var(--font-display); font-weight: 700; font-size: 18px; color: var(--accent); }
+  #card span { font-size: 13px; }
+  #hint { font-size: 13px; opacity: .8; text-shadow: 0 1px 6px rgba(0,0,0,.6); text-align: center; }
+  #fail { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 24px; text-align: center; font-size: 15px; }
+  @media (prefers-reduced-motion: reduce) { #card { transition: none; } }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<canvas id="scene" aria-label="3D diorama of the office and the street below it"></canvas>
+<div id="overlay">
+  <div id="card" aria-live="polite"><b id="card-name"></b><span id="card-role"></span></div>
+  <div id="hint">Drag to turn · pinch to zoom · tap someone</div>
+</div>
+<div id="fail">The 3D scene could not start in this browser.</div>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
