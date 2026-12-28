@@ -110,15 +110,17 @@ function clampGoal() {
   goal.az = THREE.MathUtils.clamp(goal.az, LIMIT.azMin, LIMIT.azMax);
   goal.el = THREE.MathUtils.clamp(goal.el, LIMIT.elMin, LIMIT.elMax);
   goal.zoom = THREE.MathUtils.clamp(goal.zoom, LIMIT.zoomMin, LIMIT.zoomMax);
-  // Keep the panned point inside the diorama.
+  // Keep the looked-at point inside the diorama. The allowed box grows from nothing at full zoom-out
+  // (so the whole block stays centred) to the full bounds once zoomed in, and the pan is trimmed to
+  // it, so the view never lurches as the zoom changes.
+  const allow = devTarget ? 1 : THREE.MathUtils.clamp((LIMIT.zoomMax - goal.zoom) / 0.3, 0, 1);
+  panBox.min.copy(HOME.target).lerp(BOUNDS.min, allow).min(HOME.target);
+  panBox.max.copy(HOME.target).lerp(BOUNDS.max, allow).max(HOME.target);
   goal.target.copy(HOME.target).add(pan);
-  BOUNDS.clampPoint(goal.target, goal.target);
+  panBox.clampPoint(goal.target, goal.target);
   pan.copy(goal.target).sub(HOME.target);
-  // The more zoomed out, the less of the pan is used, so the block never drifts off screen.
-  // Derived from the pan each time, so calling this again changes nothing.
-  const allow = devTarget ? 1 : THREE.MathUtils.smoothstep((1 - goal.zoom) / 0.45, 0, 1);
-  goal.target.copy(HOME.target).addScaledVector(pan, allow);
 }
+const panBox = new THREE.Box3();
 
 function placeCamera(dt) {
   const k = 1 - Math.exp(-dt * 12);
@@ -146,12 +148,27 @@ function pinchState() {
   return { dist: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
 }
 
+const worldPerPx = zoom => (2 * fitDistance * zoom * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / canvas.clientHeight;
+const camRight = new THREE.Vector3(), camUp = new THREE.Vector3();
+
 // Slide the target in the screen plane by a pixel delta.
 function panBy(dx, dy) {
-  const worldPerPx = (2 * fitDistance * cur.zoom * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / canvas.clientHeight;
-  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
-  const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
-  pan.addScaledVector(right, -dx * worldPerPx).addScaledVector(up, dy * worldPerPx);
+  const k = worldPerPx(goal.zoom);
+  camRight.setFromMatrixColumn(camera.matrixWorld, 0);
+  camUp.setFromMatrixColumn(camera.matrixWorld, 1);
+  pan.addScaledVector(camRight, -dx * k).addScaledVector(camUp, dy * k);
+}
+
+// Zoom by a factor while keeping what is under the screen point (x, y) under it, so a pinch
+// zooms into the spot between the fingers rather than the middle of the block.
+function zoomAbout(factor, x, y) {
+  const before = goal.zoom;
+  goal.zoom = THREE.MathUtils.clamp(before * factor, LIMIT.zoomMin, LIMIT.zoomMax);
+  const r = canvas.getBoundingClientRect();
+  const shift = (1 - goal.zoom / before) * worldPerPx(before);
+  camRight.setFromMatrixColumn(camera.matrixWorld, 0);
+  camUp.setFromMatrixColumn(camera.matrixWorld, 1);
+  pan.addScaledVector(camRight, (x - r.left - r.width / 2) * shift).addScaledVector(camUp, -(y - r.top - r.height / 2) * shift);
 }
 
 canvas.addEventListener('pointerdown', e => {
@@ -171,7 +188,7 @@ canvas.addEventListener('pointermove', e => {
     goal.el += dy * 0.005;
   } else if (pointers.size === 2 && pinch) {
     const now = pinchState();
-    if (now.dist > 0 && pinch.dist > 0) goal.zoom *= pinch.dist / now.dist;
+    if (now.dist > 0 && pinch.dist > 0) zoomAbout(pinch.dist / now.dist, now.mx, now.my);
     panBy(now.mx - pinch.mx, now.my - pinch.my);
     pinch = now;
   }
@@ -193,7 +210,7 @@ canvas.addEventListener('pointercancel', release);
 
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
-  goal.zoom *= Math.exp(e.deltaY * 0.0012);
+  zoomAbout(Math.exp(e.deltaY * 0.0012), e.clientX, e.clientY);
   clampGoal();
 }, { passive: false });
 
