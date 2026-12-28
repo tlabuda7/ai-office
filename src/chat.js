@@ -685,7 +685,7 @@ export function initChat({ people = [], camera, canvas, select, onSelect, direct
       `Speech to text: ${v.hasRecognition ? 'offered' : 'not offered'}; tries ${v.starts || 0}; ended ${v.ends || 0}; sound ${v.audio || 0}; voice ${v.speech || 0}; heard ${v.results || 0}; last ${v.lastMs || 0} ms; waited ${v.waited || 0}`,
       `Speech to text errors: ${v.lastError || 'none'}; ${v.startError || 'no start error'}${v.micProblem ? '; blocked' : ''}${v.listenError ? '; ' + v.listenError : ''}`,
       `Speaking: ${v.canSpeak ? 'offered' : 'not offered'}; voices ${v.voices || 0}; ${v.muted ? 'muted' : 'on'}`,
-      'Page version: 28 December, f',
+      'Page version: 28 December, g',
       `Graphics for a brain (WebGPU): ${navigator.gpu ? 'yes' : 'no'}`,
       `Inside Claude: ${window.claude ? 'yes' : 'no'}; Claude voice ${v.claudeVoice ? 'yes' : 'no'}; Claude listening ${v.claudeDictation ? 'yes' : 'no'}`,
       `Brain: ${st.engine}, ${st.state}${st.modelId ? ', ' + st.modelId : ''}`,

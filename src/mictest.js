@@ -105,28 +105,78 @@ export function initMicTest(box, { voice } = {}) {
     }
   }
 
-  const SAY = 'say "one two three four five" now';
-  const steps = [
-    { label: 'Step 1 of 5: tap, then count out loud', busy: 'Listening for 5 seconds: ' + SAY, run: () => listenOnce('1 First listen', '') },
-    { label: 'Step 2 of 5: tap to hear a voice', busy: 'You should hear a voice now', run: speakOnce },
-    { label: 'Step 3 of 5: tap, then count out loud again', busy: 'Listening for 5 seconds: ' + SAY, run: () => listenOnce('3 Listen after the voice', '') },
-    { label: 'Step 4 of 5: tap, then count out loud once more', busy: 'Listening for 5 seconds: ' + SAY, run: () => listenOnce('4 Listen, microphone mode forced', session ? 'play-and-record' : '') },
-    { label: 'Step 5 of 5: tap, then keep talking', busy: 'Measuring the microphone for 3 seconds: keep talking', run: rawMic },
-  ];
-  let at = -1, running = false;
-  const idle = () => {
-    button.disabled = false;
-    button.textContent = at < 0 ? 'Test the microphone' : at >= steps.length - 1 ? 'Test again' : steps[at + 1].label;
-    say.textContent = at >= steps.length - 1 ? 'Done. Send a picture of the lines below.' : at < 0 ? 'Five short steps, about half a minute. Each one starts when you tap.' : '';
+  // ---------- Three ways to keep the microphone alive after the page has spoken ----------
+  // On the owner's iPhone the plain test showed: once the page has spoken, speech-to-text and the
+  // raw microphone both get silence. Each way below is tried on a freshly loaded page (the
+  // microphone only recovers on a reload); results are kept for this tab so one picture shows all.
+  const KEY = 'ai-office.mictest';
+  const saved = () => {
+    try { const v = JSON.parse(w.sessionStorage.getItem(KEY) || '[]'); return Array.isArray(v) ? v.filter(x => typeof x === 'string').slice(-12).map(x => x.slice(0, 400)) : []; }
+    catch (err) { return []; }
   };
-  button.addEventListener('click', () => {
-    if (running) return;
-    if (at >= steps.length - 1) { at = -1; lines.length = 0; show(); idle(); return; }
-    if (at < 0) { quiet(); lines.length = 0; lines.push(`Sound mode control: ${session ? 'yes, now ' + session.type : 'no'}`); }
-    at++; running = true;
-    const step = steps[at];
-    button.disabled = true; button.textContent = 'Working'; say.textContent = step.busy;
-    Promise.resolve().then(step.run).catch(() => { lines.push('Step ' + (at + 1) + ': failed unexpectedly'); }).then(() => { running = false; show(); idle(); });
+  const keep = line => { try { const all = saved(); all.push(String(line).slice(0, 400)); w.sessionStorage.setItem(KEY, JSON.stringify(all.slice(-12))); } catch (err) { /* shown anyway */ } };
+  const setMode = type => { try { if (session) session.type = type; return session ? session.type : 'none'; } catch (err) { return 'failed'; } };
+  let stream = null;
+  async function openMic() {
+    try { stream = await w.navigator.mediaDevices.getUserMedia({ audio: true }); lines.push('Microphone held open: yes'); }
+    catch (err) { lines.push('Microphone held open: ' + String((err && err.name) || 'failed').slice(0, 30)); }
+  }
+  const closeMic = () => { try { if (stream) stream.getTracks().forEach(t => t.stop()); } catch (err) { /* ignore */ } stream = null; };
+
+  const SAY = 'say "one two three four five" now';
+  const WAYS = {
+    A: { name: 'A, microphone mode set before anything', prepare: async () => { lines.push('Mode set: ' + setMode('play-and-record')); }, before: async () => {} },
+    B: { name: 'B, microphone held open throughout', prepare: openMic, before: async () => {} },
+    C: { name: 'C, voice told to let go afterwards', prepare: async () => { lines.push('Nothing to prepare'); }, before: async () => { try { synth.cancel(); } catch (err) { /* ignore */ } lines.push('Let go, mode: ' + setMode('play-and-record')); } },
+  };
+  let way = null, at = -1, running = false;
+  const stepsFor = k => [
+    { label: 'Step 1 of 4: tap to prepare', busy: 'Preparing', run: () => WAYS[k].prepare() },
+    { label: 'Step 2 of 4: tap, then count out loud', busy: 'Listening for 5 seconds: ' + SAY, run: () => listenOnce('First listen', '') },
+    { label: 'Step 3 of 4: tap to hear a voice', busy: 'You should hear a voice now', run: speakOnce },
+    { label: 'Step 4 of 4: tap, then count out loud again', busy: 'Listening for 5 seconds: ' + SAY, run: async () => { WAYS[k].before(); await listenOnce('Listen after the voice', ''); } },
+  ];
+
+  const picks = document.createElement('div');
+  const pickButtons = Object.keys(WAYS).map(k => {
+    const bn = document.createElement('button');
+    bn.type = 'button'; bn.className = 'btn'; bn.textContent = 'Test ' + k;
+    bn.addEventListener('click', () => { if (running) return; quiet(); closeMic(); way = k; at = -1; lines.length = 0; lines.push('Test ' + WAYS[k].name); render(); });
+    picks.appendChild(bn);
+    return bn;
   });
-  idle();
+  box.insertBefore(picks, button);
+  const history = document.createElement('p'); history.className = 'soft'; history.style.whiteSpace = 'pre-line';
+  box.appendChild(history);
+
+  function render() {
+    const steps = way ? stepsFor(way) : [];
+    const finished = way && at >= steps.length - 1;
+    button.hidden = !way || finished;
+    button.disabled = running;
+    if (way && !finished) button.textContent = running ? 'Working' : steps[at + 1].label;
+    for (const bn of pickButtons) bn.disabled = running;
+    if (!running) say.textContent = !way ? 'Three tests: A, B and C. Reload the page before each one, then tap its button and follow the steps. After the third, send a picture of the results.'
+      : finished ? 'Done. Now reload the page and run the next test. After all three, send a picture.' : '';
+    show();
+    const past = saved();
+    history.textContent = past.length ? 'Results so far:\n' + past.join('\n') : '';
+  }
+  button.addEventListener('click', () => {
+    if (running || !way) return;
+    const steps = stepsFor(way);
+    at++; running = true;
+    say.textContent = steps[at].busy;
+    render();
+    Promise.resolve().then(steps[at].run).catch(() => { lines.push('A step failed unexpectedly'); }).then(() => {
+      running = false;
+      if (at >= steps.length - 1) {
+        closeMic();
+        const last = lines[lines.length - 1] || '';
+        keep(`${way}: ${/HEARD "/.test(last) ? 'WORKS, heard after the voice' : 'no, nothing after the voice'} | first: ${lines.some(l => /^First listen: HEARD "/.test(l)) ? 'heard' : 'NOT heard'} | ${last.split('\n')[1] || ''}`.trim());
+      }
+      render();
+    });
+  });
+  render();
 }

@@ -589,7 +589,7 @@ build().then(async () => {
         brain = createClaudeBrain(brain);
         voice = createClaudeVoice(voice);
       }
-      import('./mictest.js').then(m => m.initMicTest(document.getElementById('mictest'), { voice })).catch(err => console.warn('mictest: not loaded', err));
+      import('./mictest.js?v=g').then(m => m.initMicTest(document.getElementById('mictest'), { voice })).catch(err => console.warn('mictest: not loaded', err));
       chat = initChat({
         people, camera, canvas, select, director, brain, voice,
         onSelect: fn => { selectListeners.add(fn); return () => selectListeners.delete(fn); },
