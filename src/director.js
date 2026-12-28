@@ -76,7 +76,7 @@ export function createDirector({ cast, L }) {
   const P = {};
   for (const person of cast.people) {
     const her = person.id === 'jess' ? 'her' : 'his';
-    P[person.id] = { id: person.id, name: person.name, her, act: 'desk', step: 0, timer: 0, age: 0, engaged: false, chat: null, last: '', text: `typing at ${her} desk`, before: '', quiet: rand(0, 20) };
+    P[person.id] = { id: person.id, root: person.root, name: person.name, her, act: 'desk', step: 0, timer: 0, age: 0, engaged: false, chat: null, last: '', text: `typing at ${her} desk`, before: '', quiet: rand(0, 20) };
   }
   const everyone = Object.values(P);
   const spots = {};                                // spot name -> id of whoever has it
@@ -86,7 +86,10 @@ export function createDirector({ cast, L }) {
 
   const take = (p, ...names) => { for (const n of names) spots[n] = p.id; };
   const free = p => { for (const n in spots) if (spots[n] === p.id) delete spots[n]; };
-  const isFree = (...names) => names.every(n => !spots[n]);
+  // A place is free when nobody has it, and nobody who is talking with the viewer happens to be
+  // standing right by it (they stop wherever they were, which can be a step short of a place).
+  const inTheWay = n => everyone.some(p => p.engaged && !cast.info(p.id).seated && Math.hypot(p.root.position.x - L.spots[n].x, p.root.position.z - L.spots[n].z) < 0.9);
+  const isFree = (...names) => names.every(n => !spots[n] && !inTheWay(n));
   const arrived = (p, state) => { const i = cast.info(p.id); return i.state === state && !i.busy; };
   const angle = (from, to) => Math.atan2(L.spots[to].x - L.spots[from].x, L.spots[to].z - L.spots[from].z);
   const start = (p, act, text) => { p.act = act; p.step = 0; p.age = 0; p.quiet = 0; p.text = text; if (act !== 'return' && act !== 'leaving') p.last = act; };
@@ -243,7 +246,8 @@ export function createDirector({ cast, L }) {
     if (!p || p.engaged) return;
     p.before = p.text;
     if (p.chat) endChat(p);
-    free(p);
+    // They keep the place they have (or were walking to) while they talk with the viewer, so
+    // nobody else is sent to stand on the same spot. goHome() gives it up after release().
     p.engaged = true;
     p.act = 'engaged';
     cast.setMood(id, null);

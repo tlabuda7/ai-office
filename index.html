@@ -15,11 +15,13 @@
                  worker started from its own address would run with no policy at all on GitHub
                  Pages). Hence blob: here; script-src still decides what that worker may import.
     connect-src  where a brain is downloaded from when the owner presses Download: huggingface.co and
-                 the file servers it redirects to (*.hf.co), and raw.githubusercontent.com for the
+                 the file servers it redirects to (*.hf.co today, *.huggingface.co in the past
+                 and kept in case they return: a redirect to a host not listed here would
+                 break the download), and raw.githubusercontent.com for the
                  model's WebGPU program. Nothing else may be contacted.
   A <meta> policy cannot forbid framing, so src/boot.js refuses to start inside a frame.
 -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; worker-src 'self' blob:; connect-src 'self' https://huggingface.co https://*.hf.co https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; worker-src 'self' blob:; connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-visual">
 <title>AI office diorama</title>
 <link rel="stylesheet" href="./styles.css">
